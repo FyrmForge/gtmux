@@ -265,8 +265,8 @@ ws.add{ name = "bare" }
 }
 
 // TestWorkspaceTemp: temp workspaces with no workspaces configured. `gtmux
-// temp` takes the next number, `gtmux t <name>` a name; the picker opens on
-// temp (the only entry), C-o makes the next number, C-d + y deletes a closed
+// temp` + empty name takes the next number, `gtmux t <name>` a name; the picker opens on
+// temp (the only entry), C-o + empty name makes the next number, C-d + y deletes a closed
 // temp; `temp rm` is refused while the session is open.
 func TestWorkspaceTemp(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir()) // the daemon inherits it
@@ -279,6 +279,8 @@ func TestWorkspaceTemp(t *testing.T) {
 	c.Run("rename", "default", "renamed")
 	waitStatus(c, "renamed")
 	c.TypeLine(c.Bin() + " temp")
+	c.WaitForText("temp name")
+	c.TypeLine("") // empty name = next number
 	waitStatus(c, "tmp/1")
 	c.TypeLine(c.Bin() + " t notes")
 	waitStatus(c, "tmp/notes")
@@ -290,6 +292,8 @@ func TestWorkspaceTemp(t *testing.T) {
 	c.WaitForText("workspace: temp")
 	c.WaitForText("notes")
 	c.Ctrl('o')
+	c.WaitForText("temp name:")
+	c.TypeLine("") // empty name = next number
 	waitStatus(c, "tmp/2")
 
 	if err := c.RunErr("temp", "rm", "1"); err == nil {
@@ -369,6 +373,75 @@ gtmux.workspace.add{ name = "bad", layout = { { dir = "missing" } } }`, root))
 	for !strings.Contains(c.Run("run", "default", "show-messages"), "exited while starting") {
 		if time.Now().After(deadline) {
 			t.Fatalf("no failure message; messages:\n%s", c.Run("run", "default", "show-messages"))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestKillSessionDeleteTemp: kill-session -D on a temp session also deletes
+// its folder (async); on a plain session it deletes nothing; -A never kills.
+func TestKillSessionDeleteTemp(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	c := harness.StartWithConfig(t, "", "")
+	c.WaitForStatus("default")
+	root := filepath.Join(os.Getenv("TMPDIR"), fmt.Sprintf("gtmux-%d", os.Getuid()))
+
+	c.TypeLine(c.Bin() + " t keep")
+	waitStatus(c, "tmp/keep")
+	c.TypeLine(c.Bin() + " t gone")
+	waitStatus(c, "tmp/gone")
+
+	c.Run("run", "tmp/gone", "kill-session", "-A")
+	time.Sleep(300 * time.Millisecond)
+	if err := c.RunErr("has", "tmp/gone"); err != nil {
+		t.Fatalf("-A killed the session: %v", err)
+	}
+
+	if out := c.Run("run", "tmp/keep", "kill-session", "-D", "-t", "tmp/gone"); !strings.Contains(out, "only apply") {
+		t.Fatalf("-D -t other: got %q", out)
+	}
+
+	c.Run("run", "tmp/gone", "kill-session", "-D")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(root, "gone")); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("kill-session -D left the folder")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep")); err != nil {
+		t.Fatalf("other temp folder lost: %v", err)
+	}
+
+	c.Run("new", "plain", "-d")
+	c.Run("run", "plain", "kill-session", "-D")
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(root, "keep")); err != nil {
+		t.Fatalf("-D on a plain session deleted a folder: %v", err)
+	}
+}
+
+// TestKillSessionDeleteLast: -D on the only session still deletes the folder
+// before exit-empty shuts the server down.
+func TestKillSessionDeleteLast(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	c := harness.StartWithConfig(t, "", "")
+	c.WaitForStatus("default")
+	root := filepath.Join(os.Getenv("TMPDIR"), fmt.Sprintf("gtmux-%d", os.Getuid()))
+	c.TypeLine(c.Bin() + " t only")
+	waitStatus(c, "tmp/only")
+	c.Run("kill-session", "-t", "default")
+	c.Run("run", "tmp/only", "kill-session", "-D")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(root, "only")); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("kill-session -D on the last session left the folder")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

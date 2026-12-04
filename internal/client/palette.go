@@ -241,6 +241,9 @@ func confirmKill(act []string) []string {
 	if what == "" {
 		return act
 	}
+	if act[0] == "kill-session" && len(act) == 1 {
+		return []string{"kill-session", "-A", "-S"} // server asks (menu for temp workspaces), stays attached
+	}
 	label := "kill this " + what + "?"
 	for i, a := range act {
 		if a == "-t" && i+1 < len(act) {

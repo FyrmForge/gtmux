@@ -383,13 +383,26 @@ func (r *registry) get(name string) (*session, bool) {
 	return s, ok
 }
 
-func (r *registry) remove(name string) {
+func (r *registry) remove(name string) { r.removeThen(name, nil) }
+
+// removeThen drops the session, then runs after (if any) once it is out of the
+// registry, so removeTemp never queries the dying session. Last session with
+// exit-empty: after runs inline before os.Exit (no peers left to query, so it
+// can't deadlock). Otherwise it runs in a goroutine: removeTemp queries peers
+// and must stay off the owner goroutine.
+func (r *registry) removeThen(name string, after func()) {
 	r.mu.Lock()
 	delete(r.sessions, name)
 	delete(r.snapshots, name)
 	empty := len(r.sessions) == 0 && r.exitEmpty
 	r.mu.Unlock()
+	if after != nil && !empty {
+		go after()
+	}
 	if empty {
+		if after != nil {
+			after()
+		}
 		// exit-empty (tmux default on): last session gone, shut the daemon down.
 		// Mirror kill-server's cleanup — os.Exit skips deferred socket removal.
 		os.Remove(proto.SockPath())
@@ -877,7 +890,7 @@ func acceptConn(reg *registry, conn net.Conn) {
 			// Same-session (or overlay-opening) actions take the local path so the
 			// acting epoch is known for client-targeted replies. (switch-client
 			// is exempt inside targetSession: its -t names where the CLIENT goes.)
-			if ts := targetSession(m.Action.Args); ts != "" && ts != s.name {
+			if ts := targetSession(m.Action.Args); ts != "" && ts != s.name && !killSessionFlags(m.Action.Args) {
 				if peer, ok := reg.get(ts); ok {
 					peer.command(m.Action.Args)
 				}
@@ -886,4 +899,19 @@ func acceptConn(reg *registry, conn net.Conn) {
 			}
 		}
 	}
+}
+
+// killSessionFlags reports a kill-session carrying -A/-D/-S: those only apply
+// to the current session, so the session path rejects them with an error
+// instead of forwarding them to the -t peer.
+func killSessionFlags(args []string) bool {
+	if len(args) == 0 || args[0] != "kill-session" {
+		return false
+	}
+	for _, a := range args[1:] {
+		if a == "-A" || a == "-D" || a == "-S" {
+			return true
+		}
+	}
+	return false
 }

@@ -61,7 +61,6 @@ func TestDefaultBindsResolve(t *testing.T) {
 		"\"": {Action: []string{"split-window"}},
 		"x": {Action: []string{"confirm-before", "-p", "kill this pane?", "--", "kill-pane"}},
 		"d": {Action: []string{"detach"}},
-		"q": {Action: []string{"confirm-before", "-p", "kill this session?", "--", "set-option", "detach-on-destroy", "off", ";", "kill-session"}},
 		"&": {Action: []string{"confirm-before", "-p", "kill this window?", "--", "kill-window"}},
 		"z": {Action: []string{"resize-pane", "-Z"}},
 		"{": {Action: []string{"swap-pane", "-U"}},
@@ -90,6 +89,10 @@ func TestDefaultBindsResolve(t *testing.T) {
 		if got.Local != exp.Local || !equalStrs(got.Action, exp.Action) {
 			t.Errorf("key %q: got %+v, want %+v", key, got, exp)
 		}
+	}
+	// prefix+q: kill-session -A -S (asks first, stays attached).
+	if ops := binds.Resolve("q"); len(ops) != 1 || ops[0].Command != "kill-session -A -S" {
+		t.Errorf("key q: got %+v", ops)
 	}
 	// prefix+s / prefix+W open modal picker components (gtmux.open), not server
 	// actions.

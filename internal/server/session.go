@@ -921,8 +921,9 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 	// client that triggered them rather than broadcasting.
 	actingEpoch := 0
 	var killReplyCh chan struct{}
-	frozen := false // upgrade dumped: ignore every further event (see dumpEvent)
-	killed := false // session ends by kill (not last-window-close): detach-on-destroy applies
+	frozen := false     // upgrade dumped: ignore every further event (see dumpEvent)
+	killDelete := false // kill-session -D: also delete a temp workspace's folder
+	killed := false     // session ends by kill (not last-window-close): detach-on-destroy applies
 
 	hostname, _ := os.Hostname()
 	if hostname == "" {
@@ -3109,10 +3110,23 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 			unlinkWindow()
 		case "kill-session":
 			// -t another session: hand the kill to its goroutine (like
-			// detach-client -t), instead of killing this one.
-			if len(args) >= 2 && args[0] == "-t" {
-				name := strings.TrimSuffix(strings.TrimPrefix(args[1], "="), ":")
+			// detach-client -t), instead of killing this one. -A/-D/-S are
+			// current-session only.
+			ask, del, stay := false, false, false
+			for _, a := range args {
+				ask = ask || a == "-A"
+				del = del || a == "-D"
+				stay = stay || a == "-S"
+			}
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] != "-t" {
+					continue
+				}
+				name := strings.TrimSuffix(strings.TrimPrefix(args[i+1], "="), ":")
 				if name != s.name {
+					if ask || del || stay {
+						return "kill-session -A/-D/-S only apply to the current session"
+					}
 					peer, ok := reg.get(name)
 					if !ok {
 						return "can't find session: " + name
@@ -3121,6 +3135,30 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 					return errText
 				}
 			}
+			// -A asks the acting client first (menu for a temp workspace, y/n
+			// otherwise); -D also deletes the temp folder after teardown; -S
+			// stays attached (detach-on-destroy off) like prefix+q.
+			if ask {
+				if attachments[actingEpoch] == nil {
+					return "kill-session -A: no client to ask"
+				}
+				suffix, flag := "", []string{}
+				if stay {
+					suffix, flag = " -S", []string{"-S"}
+				}
+				if userOpts["@workspace"] == "temp" && userOpts["@project"] != "" {
+					sendTo(actingEpoch, &proto.ServerMsg{ClientAction: []string{"display-menu", "-T", "kill tmp/" + userOpts["@project"] + "?", "--",
+						"kill, keep folder", "kill-session" + suffix,
+						"kill + delete folder", "kill-session" + suffix + " -D"}})
+				} else {
+					sendTo(actingEpoch, &proto.ServerMsg{ClientAction: append([]string{"confirm-before", "-p", "kill this session?", "--", "kill-session"}, flag...)})
+				}
+				break
+			}
+			if stay {
+				detachOnDestroy = false
+			}
+			killDelete = del
 			// Ends this session after the current event finishes (the loop
 			// checks done). Runs on the session's own goroutine, so it can't
 			// block on kill() like the CLI path — it just flips the flags.
@@ -3156,7 +3194,7 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 					if keepZoom && wasZoomed { // re-zoom first: the switch's fullSync then shows it
 						actorDo(tw, func() { tw.zoomed = true; tw.reflow() })
 					}
-					switchToWindow(twi) // sends its own fullSync
+					switchToWindow(twi)                      // sends its own fullSync
 					prevFocus = windows[active].actor.active // switchToWindow refocused
 					switched = true
 				}
@@ -4518,7 +4556,15 @@ loop:
 		// links survives (only the last viewer stops the actor + closes panes).
 		releaseWindow(wl, true)
 	}
-	reg.remove(s.name)
+	var afterRemove func()
+	if project := userOpts["@project"]; killDelete && userOpts["@workspace"] == "temp" && project != "" {
+		afterRemove = func() {
+			if err := reg.removeTemp(project); err != nil {
+				log.Printf("gtmux kill-session -D %s: %v", s.name, err)
+			}
+		}
+	}
+	reg.removeThen(s.name, afterRemove)
 	if killReplyCh != nil {
 		killReplyCh <- struct{}{}
 	}

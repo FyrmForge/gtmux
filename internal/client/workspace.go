@@ -1,7 +1,9 @@
 package client
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -182,8 +184,17 @@ func Temp(args []string) error {
 	name := ""
 	if len(args) == 1 {
 		name = args[0]
+	} else if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, "temp name (empty = next number): ")
+		name = readName(os.Stdin)
 	}
 	return runAction(insideSession(), []string{"workspace-open", "temp", name})
+}
+
+// readName reads one line from r, trimmed; EOF or error yields "".
+func readName(r io.Reader) string {
+	line, _ := bufio.NewReader(r).ReadString('\n')
+	return strings.TrimSpace(line)
 }
 
 // runAction carries out a workspace-open/-new action: inside gtmux the daemon

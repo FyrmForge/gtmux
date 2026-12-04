@@ -211,10 +211,12 @@ gtmux.bind("\"", gtmux.split_down) -- new pane below
 gtmux.bind("x", function() gtmux.confirm_before("kill-pane", "kill this pane?") end)
 gtmux.bind("d", gtmux.detach)
 gtmux.bind("&", function() gtmux.confirm_before("kill-window", "kill this window?") end)
--- prefix+q kills the session but keeps you in gtmux: detach-on-destroy off on
--- just this session moves the client to another one (it only detaches when
--- this was the last). prefix+Q-style binds without it kill and exit.
-gtmux.bind("q", function() gtmux.confirm_before("set-option detach-on-destroy off ; kill-session", "kill this session?") end)
+-- prefix+q kills the session but keeps you in gtmux: -S sets detach-on-destroy
+-- off for just this session (moves the client to another one; it only detaches
+-- when this was the last), and only once the kill is confirmed.
+-- -A asks first: y/n, or for a temp session a menu that can also delete its
+-- folder.
+gtmux.bind("q", function() gtmux.run_command("kill-session -A -S") end)
 -- rename (prefix+$ / prefix+,): the shared prompt box at the top centre,
 -- prefilled with the current name — reads "rename-window: <name>", the same
 -- as typing rename-window into the command palette.
@@ -575,8 +577,8 @@ end)
 --
 -- "temp" (last in the Tab cycle; `gtmux ws temp`) lists scratch folders under
 -- $TMPDIR (`gtmux temp`): Enter on a no-match filter creates a temp with that
--- name, C-o the next numbered one, C-d deletes the selected (y to confirm;
--- refused while its session is open).
+-- name, C-o asks for a name (empty = the next numbered one), C-d deletes the
+-- selected (y to confirm; refused while its session is open).
 --
 -- New-project wizard (`gtmux ws new`, or from the picker): name → template
 -- (2+ templates) → create on GitHub? (account only) → private? → summary.
@@ -755,7 +757,11 @@ function gtmux.workspace.picker(ws, opts)
         inner:text(x, 0, " " .. n .. " ", on and "fg=black,bg=cyan" or "fg=white")
         x = x + #n + 3
       end
-      input_draw(inner, 1, 1, "filter: ", st.input, "fg=yellow")
+      if st.naming then
+        input_draw(inner, 1, 1, "temp name: ", st.naming, "fg=yellow")
+      else
+        input_draw(inner, 1, 1, "filter: ", st.input, "fg=yellow")
+      end
       local list_h = inner.h - 4
       if d.status ~= "" then
         inner:text(1, inner.h - 1, d.status, "fg=red")
@@ -768,8 +774,10 @@ function gtmux.workspace.picker(ws, opts)
         inner:text(1, inner.h - 1, "delete temp " .. st.confirm .. "? y/n", "fg=black,bg=yellow")
       elseif st.err then
         inner:text(1, inner.h - 1, st.err, "fg=red")
+      elseif st.naming then
+        inner:text(1, inner.h - 1, "Enter: create (empty = next number), Esc: back", "fg=cyan")
       elseif temp then
-        inner:text(1, inner.h - 1, "C-o new temp, C-d delete", "fg=cyan")
+        inner:text(1, inner.h - 1, "C-o new temp (asks name), C-d delete", "fg=cyan")
       end
       if st.sel > #rows then st.sel = math.max(1, #rows) end
       local top = math.max(0, st.sel - list_h)
@@ -809,6 +817,17 @@ function gtmux.workspace.picker(ws, opts)
       local temp = d and d.workspace == "temp"
       local fixed = d and d.workspace == "folders" -- declared in server.lua: no create
       st.err = nil
+      if st.naming then
+        if key == "Enter" or key == "C-m" then
+          gtmux.workspace.open("temp", st.naming.text)
+          ui:close()
+        elseif key == "Escape" or key == "C-c" then
+          st.naming = nil
+        else
+          input_key(st.naming, key)
+        end
+        return
+      end
       if st.confirm then
         if key == "y" then
           st.err = gtmux.workspace.remove_temp(st.confirm)
@@ -835,8 +854,7 @@ function gtmux.workspace.picker(ws, opts)
         if p and d then gtmux.workspace.open(d.workspace, p.name) end
         ui:close()
       elseif key == "C-o" and temp then
-        gtmux.workspace.open("temp", "")
-        ui:close()
+        st.naming = input_new()
       elseif key == "C-o" and not fixed then
         st.wiz = wizard(st.filter, false)
       elseif key == "C-d" and temp then
