@@ -1288,9 +1288,12 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 		// switch loops rather than returning), or it orphans on the outer terminal.
 		// toggle_dock state is per-client, not per-session: carry it across the
 		// rebuild by dock name so a hidden dock stays hidden after a switch.
+		// prose highlighting is per-client too, carried the same way.
 		compMu.Lock()
 		forced := map[string]int8{}
+		prose := false
 		if comp != nil {
+			prose = comp.prose
 			os.Stdout.Write(comp.restoreKitty())
 			os.Stdout.Write(comp.restoreCursor())
 			for _, d := range comp.allDocks {
@@ -1301,6 +1304,7 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 		}
 		comp = newCompositor()
 		comp.cfg = cliCfg
+		comp.prose = prose
 		comp.setPhysical(cols, rows)
 		comp.rebuildWidgets(curBinds()) // the widgets' fns live in this VM
 		var rc, rr int
