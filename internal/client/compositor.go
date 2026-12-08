@@ -9,6 +9,7 @@ package client
 import (
 	"fmt"
 	"log"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -1709,6 +1710,12 @@ func (c *compositor) emit(dirty map[int]bool) []byte {
 			}
 		}
 	}
+	// Prose coloring of a row depends on its neighbours (split quotes).
+	if c.prose {
+		for row := range maps.Clone(dirty) {
+			dirty[row-1], dirty[row+1] = true, true
+		}
+	}
 	var b strings.Builder
 	b.WriteString("\x1b[?2026h\x1b[?25l")
 
@@ -1892,7 +1899,14 @@ func (c *compositor) buildRow(row int) emu.Line {
 		paneLine := c.panes[pr.ID][localRow]
 		if c.prose && paneLine != nil {
 			if _, isAgent := c.agentState[pr.ID]; isAgent {
-				paneLine = proseLine(paneLine)
+				var prev, next emu.Line
+				if rows := c.panes[pr.ID]; localRow > 0 && localRow-1 < len(rows) {
+					prev = rows[localRow-1]
+				}
+				if rows := c.panes[pr.ID]; localRow+1 < len(rows) {
+					next = rows[localRow+1]
+				}
+				paneLine = proseLine(prev, paneLine, next)
 			}
 		}
 		for x := 0; x < pr.Cols; x++ {

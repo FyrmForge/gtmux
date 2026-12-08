@@ -21,8 +21,10 @@ import (
 //   Capitalized      bold  (names, sentence anchors)
 //   punctuation      dim
 //
-// ponytail: line-local only — a code span or quote broken across a wrap loses
-// its color on the continuation line. Per-word category, no NLP.
+// ponytail: a quote or code span split by a hard wrap is colored on both rows
+// only when both agree (prev ends open, this row closes it; or this row ends
+// open and next holds the closing mark). One row of carry. Per-word category,
+// no NLP.
 
 var functionWords = map[string]bool{}
 
@@ -47,26 +49,22 @@ func proseEligible(g emu.Glyph) bool {
 	return g.FG == emu.DefaultFG && g.BG == emu.DefaultBG
 }
 
-// proseLine returns a recolored copy of one pane row. The source line is never
-// mutated (the toggle must revert cleanly on the next repaint).
-func proseLine(src emu.Line) emu.Line {
-	out := make(emu.Line, len(src))
-	copy(out, src)
+const (
+	catNone = iota
+	catCode
+	catQuote
+	catNumber
+	catFunc
+	catCap
+	catPunct
+)
 
-	const (
-		catNone = iota
-		catCode
-		catQuote
-		catNumber
-		catFunc
-		catCap
-		catPunct
-	)
-	cat := make([]uint8, len(src))
-
-	// Span pass: backtick code spans and double-quoted spans. A '`' or '"'
-	// inside app-styled cells is the app's own output — never toggles ours.
-	inCode, inQuote := false, false
+// proseSpans runs the span pass: backtick code spans and double-quoted spans.
+// A '`' or '"' inside app-styled cells is the app's own output and never
+// toggles ours. It starts in the given state and reports the state at end of
+// row plus where the still-open spans began.
+func proseSpans(src emu.Line, inQuote, inCode bool) (cat []uint8, endQuote, endCode bool, quoteStart, codeStart int) {
+	cat = make([]uint8, len(src))
 	for i, g := range src {
 		if !proseEligible(g) {
 			continue
@@ -75,11 +73,16 @@ func proseLine(src emu.Line) emu.Line {
 		case '`':
 			cat[i] = catCode
 			inCode = !inCode
+			codeStart = i
 			continue
 		case '"', '“', '”':
 			if !inCode {
 				cat[i] = catQuote
-				inQuote = g.Char == '“' || (g.Char == '"' && !inQuote)
+				open := g.Char == '“' || (g.Char == '"' && !inQuote)
+				if open && !inQuote {
+					quoteStart = i
+				}
+				inQuote = open
 				continue
 			}
 		}
@@ -89,6 +92,57 @@ func proseLine(src emu.Line) emu.Line {
 		case inQuote:
 			cat[i] = catQuote
 		}
+	}
+	return cat, inQuote, inCode, quoteStart, codeStart
+}
+
+// proseHasMark reports whether l holds an eligible mark that could close a
+// quote (or a code span when code is true).
+func proseHasMark(l emu.Line, code bool) bool {
+	for _, g := range l {
+		if !proseEligible(g) {
+			continue
+		}
+		if code && g.Char == '`' || !code && (g.Char == '"' || g.Char == '”') {
+			return true
+		}
+	}
+	return false
+}
+
+// proseLine returns a recolored copy of one pane row. The source line is never
+// mutated (the toggle must revert cleanly on the next repaint). prev and next
+// are the adjacent rows (nil at the pane edge), used to carry a span that a
+// hard wrap split across the row boundary.
+func proseLine(prev, src, next emu.Line) emu.Line {
+	out := make(emu.Line, len(src))
+	copy(out, src)
+
+	// ponytail: carry is one row deep. prev's end state is scanned from a
+	// not-in-span start, so a quote spanning 3+ rows loses color in the middle.
+	var startQuote, startCode bool
+	if prev != nil {
+		_, pq, pc, _, _ := proseSpans(prev, false, false)
+		startQuote = pq && proseHasMark(src, false)
+		startCode = pc && proseHasMark(src, true)
+	}
+	cat, inQuote, inCode, quoteStart, codeStart := proseSpans(src, startQuote, startCode)
+
+	// A span still open at end of row is kept only if next holds its closing
+	// mark; otherwise its closing mark on the next row would open a fresh span
+	// to end of line, so leave the half plain.
+	unmark := func(from int, c uint8) {
+		for k := from; k < len(cat); k++ {
+			if cat[k] == c {
+				cat[k] = catNone
+			}
+		}
+	}
+	if inQuote && !proseHasMark(next, false) {
+		unmark(quoteStart, catQuote)
+	}
+	if inCode && !proseHasMark(next, true) {
+		unmark(codeStart, catCode)
 	}
 
 	// Word pass: tokenize the remaining eligible cells. Char 0 spacer cells
