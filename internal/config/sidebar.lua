@@ -17,6 +17,8 @@
 --     title = true,     -- show the agent's current task title
 --     preview = true,   -- preview the cursor's row in the pane area while focused
 --     focus = "both",   -- "nav" | "bind" | "both" | "" (not focusable)
+--     sort = "server",  -- "server" (server order) | "recent" (current on top, then
+--                       --   last used by THIS client; never-visited keep server order)
 --     -- Agent row template; "\n" starts a new line, indented under its session.
 --     -- Fields: {tag} {glyph} {name} {session} {window} {pane} {title} {command}.
 --     fmt = "{glyph} {name}\n{title}",
@@ -27,7 +29,7 @@
 --   }
 local defaults = {
   dock = "left", size = 25, name = "sidebar", interval = 1, min_cols = 110,
-  spinner = true, title = true, preview = true, focus = "both",
+  spinner = true, title = true, preview = true, focus = "both", sort = "server",
   fmt = "{glyph} {name}\n{title}",
   agents = { claude = "cl", codex = "cx", opencode = "oc",
              aider = "ai", gemini = "gm", amp = "am" },
@@ -85,6 +87,10 @@ return function(opts)
   local selName = nil
   local scrollTop = 1  -- first rendered row shown, so the cursor can't walk off
   local rowTarget = {} -- canvas row -> switch target, for on_click (sessions AND agents)
+  -- sort = "recent": when this client was last attached to each session, as a
+  -- counter bumped on every switch the draw sees. Client-local and in memory:
+  -- a fresh attach starts with only the current session known.
+  local lastUsed, useClock, lastCur = {}, 0, nil
 
   -- glyphFor classifies one agent pane: the glyph + style that say whether it's
   -- working, blocked on you, or done. State comes from the client's agent
@@ -150,8 +156,23 @@ return function(opts)
         return #rows
       end
 
+      local sessions = gtmux.sessions()
+      if opts.sort == "recent" then
+        if cur ~= lastCur then
+          useClock = useClock + 1
+          lastUsed[cur], lastCur = useClock, cur
+        end
+        local pos = {}
+        for i, s in ipairs(sessions) do pos[s.name] = i end
+        table.sort(sessions, function(a, b)
+          local ua, ub = lastUsed[a.name] or 0, lastUsed[b.name] or 0
+          if ua ~= ub then return ua > ub end
+          return pos[a.name] < pos[b.name] -- never visited: server order
+        end)
+      end
+
       local firstSession, prevWasCur = true, false
-      for _, s in ipairs(gtmux.sessions()) do
+      for _, s in ipairs(sessions) do
         -- A dim rule between groups, not a blank line: at a glance you can see
         -- where one session's agents end and the next session begins. Inset a
         -- column each side so it reads as a divider, not a second border.

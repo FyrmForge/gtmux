@@ -318,3 +318,51 @@ func TestSidebarBorderGreenWhenFocused(t *testing.T) {
 		t.Fatalf("focused border %v, want green", got)
 	}
 }
+
+// sort = "recent": current session on top, then this client's last-used order;
+// never-visited sessions keep server order below.
+func TestSidebarSortRecent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "client.lua")
+	if err := os.WriteFile(path, []byte(`require("gtmux.sidebar"){ size = 24, title = false, spinner = false, sort = "recent" }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, binds := LoadClient(path)
+	defer binds.Close()
+	w := lastWidget(cfg)
+
+	attached := "two"
+	binds.Hooks = WidgetHooks{
+		Snapshot: func() *proto.StateSnapshot {
+			var ss []proto.SnapSession
+			for _, n := range []string{"one", "two", "three", "four"} {
+				ss = append(ss, proto.SnapSession{Name: n, Windows: []proto.SnapWindow{{Index: 1, Active: true}}})
+			}
+			return &proto.StateSnapshot{Sessions: ss}
+		},
+		Context: func() map[string]string { return map[string]string{"session": attached, "pane": "%1"} },
+	}
+	var state *lua.LTable
+	order := func() string {
+		var cv *Canvas
+		cv, _, state, _ = binds.RunComponent(w.Component, state, 24, 20, emu.White, emu.Black, 0)
+		var names []string
+		for _, l := range canvasText(cv) {
+			for _, n := range []string{"one", "two", "three", "four"} {
+				if strings.Contains(l, " "+n) && !strings.Contains(l, "SESSIONS") {
+					names = append(names, n)
+				}
+			}
+		}
+		return strings.Join(names, ",")
+	}
+
+	if got := order(); got != "two,one,three,four" {
+		t.Fatalf("first draw: got %s", got)
+	}
+	attached = "four"
+	order()
+	attached = "three"
+	if got := order(); got != "three,four,two,one" {
+		t.Fatalf("after switches: got %s", got)
+	}
+}
