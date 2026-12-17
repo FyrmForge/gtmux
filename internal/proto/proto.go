@@ -382,6 +382,42 @@ type ClientMsg struct {
 	CopyDrag      *CopyDrag
 	Preview       *PreviewRequest
 	Workspace     *WorkspaceRequest
+	ProxyEnv      *ProxyEnv
+	Ping          *Ping
+	Watch         *WatchRequest
+	Caps          *CapsRequest
+}
+
+// CapsRequest asks which wire version the daemon speaks: the reply is an Ack
+// whose Out is the number. A daemon from before it existed does not know the
+// field, sees an empty message and hangs up, which `gtmux proxy` reads as
+// "older than the installed binary".
+type CapsRequest struct{}
+
+// WatchRequest turns the connection into a background feed: the server sends a
+// ServerMsg.Feed about once a second (only when it changed, and once at once)
+// and keeps answering Ping and PreviewRequest on it until it is closed.
+type WatchRequest struct{}
+
+// Ping is sent every few seconds on remote connections. The server echoes Sent
+// back in a Pong; the client times the round trip and treats long silence as a
+// dead link. Sent is the client's own clock and means nothing to the server.
+type Ping struct{ Sent int64 }
+
+// Pong answers a Ping.
+type Pong struct{ Sent int64 }
+
+// Version is the wire version `gtmux proxy` announces as "gtmux-proto <N>".
+// Bump it when the client/server messages stop being compatible.
+const Version = 1
+
+// ProxyEnv is the optional first message on a connection that arrives through
+// `gtmux proxy`: the remote machine's own environment, used for an Attach on
+// that connection that carries no Env of its own. The sender then starts a
+// fresh gob stream (new encoder), so the server swaps to a new decoder after
+// reading it. Never log it.
+type ProxyEnv struct {
+	Env map[string]string
 }
 
 // WorkspaceRequest is a one-shot workspace query/action (`gtmux workspace`, the
@@ -491,6 +527,10 @@ type ServerMsg struct {
 	// CommandExits reports OSC 133 command-finished events (a command run in a
 	// pane exited) so the client can fire gtmux.on("command-exited", …).
 	CommandExits []CommandExit
+	// Pong answers a Ping. Carries nothing else.
+	Pong *Pong
+	// Feed is the whole-server state sent on a Watch connection.
+	Feed *StateSnapshot
 }
 
 // CommandExit is one OSC 133 D (command-finished) event: a command run in a

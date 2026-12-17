@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	lua "github.com/yuin/gopher-lua"
 	"golang.org/x/term"
 
+	"github.com/FyrmForge/gtmux/internal/bgcache"
 	"github.com/FyrmForge/gtmux/internal/config"
 	"github.com/FyrmForge/gtmux/internal/emu"
 	"github.com/FyrmForge/gtmux/internal/proto"
@@ -20,8 +22,8 @@ import (
 )
 
 // workspaceQuery sends one WorkspaceRequest and returns the reply.
-func workspaceQuery(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
-	reply, err := oneShotReply(&proto.ClientMsg{Workspace: req})
+func workspaceQuery(m machine, req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
+	reply, err := oneShotReply(m, &proto.ClientMsg{Workspace: req})
 	if err != nil {
 		return nil, err
 	}
@@ -31,16 +33,102 @@ func workspaceQuery(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) 
 	return reply.Workspace, nil
 }
 
+// wsResult is a cached "list" answer, errors included.
+type wsResult struct {
+	Rep *proto.WorkspaceReply
+	Err string
+}
+
+// workspaceHook is workspaceQuery for the picker, which asks while the UI lock
+// is held. With bg unset (this laptop, attached to it) it is a direct call.
+// Otherwise it must never block: a list is
+// served from cache and refreshed in the background (fresh then repaints), and
+// a write (refresh, temp-rm) runs in the background with failures reported to
+// failed. The first list of a machine answers "loading" until it lands.
+func workspaceHook(c *bgcache.Cache, m machine, bg bool, req *proto.WorkspaceRequest, fresh func(), failed func(error)) (*proto.WorkspaceReply, error) {
+	if !bg {
+		return workspaceQuery(m, req)
+	}
+	if req.Op != "list" {
+		go func() {
+			err := ensureLocal(m)
+			if err == nil {
+				_, err = workspaceQuery(m, req)
+			}
+			if err != nil {
+				failed(err)
+			}
+		}()
+		return &proto.WorkspaceReply{}, nil
+	}
+	key := qualify(m, "") + "\x00" + req.Workspace + "\x00" + req.Session
+	raw := c.GetThen(key, func() string {
+		var rep *proto.WorkspaceReply
+		err := ensureLocal(m)
+		if err == nil {
+			rep, err = workspaceQuery(m, req)
+		}
+		r := wsResult{Rep: rep}
+		if err != nil {
+			r.Err = err.Error()
+		}
+		b, _ := json.Marshal(r)
+		return string(b)
+	}, fresh)
+	var r wsResult
+	if raw == "" || json.Unmarshal([]byte(raw), &r) != nil {
+		return &proto.WorkspaceReply{Status: "loading " + machineLabel(m) + "..."}, nil
+	}
+	if r.Err != "" {
+		return nil, fmt.Errorf("%s", r.Err)
+	}
+	return r.Rep, nil
+}
+
+// ensureLocal starts the local daemon when m is this laptop: a client attached
+// to a remote may have none yet.
+func ensureLocal(m machine) error {
+	if isRemote(m) {
+		return nil
+	}
+	return ensureServer()
+}
+
+// workspaceRequest turns a workspace-open/-new action into its one-shot
+// request. Env carries SSH_AUTH_SOCK for a local daemon only: the environment
+// of this machine is never sent to a remote, whose own proxy supplies it.
+func workspaceRequest(action []string, local bool) *proto.WorkspaceRequest {
+	unquote := func(s string) string {
+		if s == `""` {
+			return ""
+		}
+		return s
+	}
+	req := &proto.WorkspaceRequest{Op: "open", Workspace: unquote(action[1]), Project: unquote(action[2])}
+	if local {
+		req.Env = map[string]string{"SSH_AUTH_SOCK": os.Getenv("SSH_AUTH_SOCK")}
+	}
+	if action[0] == "workspace-new" {
+		req.Op, req.Template, req.GitHub, req.Private = "new", action[3], action[4] == "1", action[5] == "1"
+	}
+	return req
+}
+
+// inGtmuxPane reports whether this process runs in a pane of the local daemon.
+func inGtmuxPane() bool {
+	parts := strings.SplitN(os.Getenv("GTMUX"), ",", 3)
+	return len(parts) == 3 && parts[0] == proto.SockPath()
+}
+
 // insideSession returns the session this process runs in when it's a pane of
 // THIS daemon ($GTMUX = "sock,pid,name"), else "". $GTMUX's name is from when
 // the pane spawned, so after a rename-session it's stale: confirm it still
 // holds our pane ($GTMUX_PANE), else find the session that does.
 func insideSession() string {
-	parts := strings.SplitN(os.Getenv("GTMUX"), ",", 3)
-	if len(parts) != 3 || parts[0] != proto.SockPath() {
+	if !inGtmuxPane() {
 		return ""
 	}
-	name, pane := parts[2], os.Getenv("GTMUX_PANE")
+	name, pane := strings.SplitN(os.Getenv("GTMUX"), ",", 3)[2], os.Getenv("GTMUX_PANE")
 	if pane == "" {
 		return name
 	}
@@ -51,7 +139,7 @@ func insideSession() string {
 	if holds(name) {
 		return name
 	}
-	if sessions, err := listSessions(); err == nil {
+	if sessions, err := listSessions(machine{}); err == nil {
 		for _, s := range sessions {
 			if s.Name != name && holds(s.Name) {
 				return s.Name
@@ -79,8 +167,13 @@ func wsNewOrder(args []string) []string {
 // `gtmux ws new [<ws>] [<name>] [--template T] [--gh] [--private]`
 // (also `<ws> new|n ...`, and workspacer's single-dash flags).
 func Workspace(args []string) error {
-	if err := ensureServer(); err != nil {
-		return err
+	// Outside gtmux new_session_host picks the machine; inside, the pane's own
+	// server does, as it always has.
+	host := cliNewHost()
+	if !isRemote(host) {
+		if err := ensureServer(); err != nil {
+			return err
+		}
 	}
 	args = wsNewOrder(args)
 	inside := insideSession()
@@ -92,14 +185,14 @@ func Workspace(args []string) error {
 		if len(args) == 2 {
 			ws = args[1]
 		}
-		return runAction(inside, []string{"workspace-open", ws, workspace.HomeProject})
+		return runAction(inside, host, []string{"workspace-open", ws, workspace.HomeProject})
 	}
 	if len(args) > 0 && args[0] == "refresh" {
 		ws := ""
 		if len(args) > 1 {
 			ws = args[1]
 		}
-		_, err := workspaceQuery(&proto.WorkspaceRequest{Op: "refresh", Workspace: ws, Session: inside})
+		_, err := workspaceQuery(host, &proto.WorkspaceRequest{Op: "refresh", Workspace: ws, Session: inside})
 		return err
 	}
 	var action []string // the session command that does the work
@@ -141,7 +234,7 @@ func Workspace(args []string) error {
 		} else {
 			var ok bool
 			var err error
-			if action, ok, err = pickStandalone(pos[0], inside, true, pos[1]); err != nil || !ok {
+			if action, ok, err = pickStandalone(host, pos[0], inside, true, pos[1]); err != nil || !ok {
 				return err
 			}
 		}
@@ -157,25 +250,28 @@ func Workspace(args []string) error {
 		if project == "" {
 			var ok bool
 			var err error
-			if action, ok, err = pickStandalone(ws, inside, false, ""); err != nil || !ok {
+			if action, ok, err = pickStandalone(host, ws, inside, false, ""); err != nil || !ok {
 				return err
 			}
 		}
 	}
-	return runAction(inside, action)
+	return runAction(inside, host, action)
 }
 
 // Temp is `gtmux temp|t [<name>]` (open/create; no name = next number) and
 // `gtmux temp rm <name>`.
 func Temp(args []string) error {
-	if err := ensureServer(); err != nil {
-		return err
+	host := cliNewHost()
+	if !isRemote(host) {
+		if err := ensureServer(); err != nil {
+			return err
+		}
 	}
 	if len(args) > 0 && args[0] == "rm" {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: gtmux temp rm <name>")
 		}
-		_, err := workspaceQuery(&proto.WorkspaceRequest{Op: "temp-rm", Project: args[1]})
+		_, err := workspaceQuery(host, &proto.WorkspaceRequest{Op: "temp-rm", Project: args[1]})
 		return err
 	}
 	if len(args) > 1 {
@@ -188,7 +284,7 @@ func Temp(args []string) error {
 		fmt.Fprint(os.Stderr, "temp name (empty = next number): ")
 		name = readName(os.Stdin)
 	}
-	return runAction(insideSession(), []string{"workspace-open", "temp", name})
+	return runAction(insideSession(), host, []string{"workspace-open", "temp", name})
 }
 
 // readName reads one line from r, trimmed; EOF or error yields "".
@@ -199,23 +295,19 @@ func readName(r io.Reader) string {
 
 // runAction carries out a workspace-open/-new action: inside gtmux the daemon
 // builds and switches the acting client (never a nested attach); outside, a
-// one-shot request builds it and this process becomes `gtmux attach`.
-func runAction(inside string, action []string) error {
+// one-shot request to host builds it and this process becomes `gtmux attach`.
+func runAction(inside string, host machine, action []string) error {
 	if inside != "" {
 		_, err := Command(inside, action)
 		return err
 	}
-	req := &proto.WorkspaceRequest{
-		Op: "open", Workspace: action[1], Project: action[2],
-		Env: map[string]string{"SSH_AUTH_SOCK": os.Getenv("SSH_AUTH_SOCK")},
-	}
-	if action[0] == "workspace-new" {
-		req.Op, req.Template, req.GitHub, req.Private = "new", action[3], action[4] == "1", action[5] == "1"
+	req := workspaceRequest(action, !isRemote(host))
+	if req.Op == "new" {
 		fmt.Fprintf(os.Stderr, "creating %s…\n", req.Project)
 	} else {
 		fmt.Fprintf(os.Stderr, "opening %s %s…\n", req.Workspace, req.Project)
 	}
-	rep, err := workspaceQuery(req)
+	rep, err := workspaceQuery(host, req)
 	if err != nil {
 		return err
 	}
@@ -225,23 +317,31 @@ func runAction(inside string, action []string) error {
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(self, []string{"gtmux", "attach", rep.Session}, os.Environ())
+	target := rep.Session
+	if isRemote(host) {
+		target = qualify(host, rep.Session)
+	}
+	return syscall.Exec(self, []string{"gtmux", "attach", target}, os.Environ())
 }
 
 // pickStandalone runs gtmux.workspace.picker on a blank screen — no attached
 // session, no compositor: the component paints a canvas, keys feed its on_key,
 // and a workspace-open/-new op ends the loop with that action. Esc/close = !ok.
-func pickStandalone(ws, session string, isNew bool, name string) ([]string, bool, error) {
+func pickStandalone(host machine, ws, session string, isNew bool, name string) ([]string, bool, error) {
 	// A bad workspace name is a plain CLI error, not a full-screen picker
 	// holding only that error.
-	if _, err := workspaceQuery(&proto.WorkspaceRequest{Op: "list", Workspace: ws, Session: session}); err != nil {
+	if _, err := workspaceQuery(host, &proto.WorkspaceRequest{Op: "list", Workspace: ws, Session: session}); err != nil {
 		return nil, false, err
 	}
 	cfg, binds := config.LoadClient(config.ClientConfigPath())
 	defer binds.Close()
+	cache := bgcache.New(time.Second)
 	binds.Hooks = config.WidgetHooks{
-		Workspace: workspaceQuery,
-		Context:   func() map[string]string { return map[string]string{"session": session} },
+		// The picker's tick repaints, so a refresh needs no nudge of its own.
+		Workspace: func(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
+			return workspaceHook(cache, host, isRemote(host), req, nil, func(error) {})
+		},
+		Context: func() map[string]string { return map[string]string{"session": session} },
 	}
 	var modal *config.ModalOpen
 	for _, op := range binds.RunWorkspacePicker(ws, isNew, name) {

@@ -5,6 +5,7 @@
 package server
 
 import (
+	"bufio"
 	"encoding/gob"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -709,18 +711,31 @@ func Run(resumePath string) error {
 // input/resize/close as events to it. It does not itself own any session
 // state.
 func acceptConn(reg *registry, conn net.Conn) {
-	dec := gob.NewDecoder(conn)
+	// A gob decoder reads a bufio.Reader exactly message by message, so after
+	// ProxyEnv the buffered bytes can be handed to a fresh decoder intact.
+	br := bufio.NewReader(conn)
+	dec := gob.NewDecoder(br)
 	enc := gob.NewEncoder(conn)
 
 	var msg proto.ClientMsg
-	if err := dec.Decode(&msg); err != nil {
-		// A connect-then-immediately-hang-up with no message is a health
-		// check (auto-spawn's probeSocket), not an error worth logging.
-		if err != io.EOF {
-			log.Printf("expected attach or list message: %v", err)
+	var proxyEnv *proto.ProxyEnv
+	for {
+		msg = proto.ClientMsg{}
+		if err := dec.Decode(&msg); err != nil {
+			// A connect-then-immediately-hang-up with no message is a health
+			// check (auto-spawn's probeSocket), not an error worth logging.
+			if err != io.EOF {
+				log.Printf("expected attach or list message: %v", err)
+			}
+			conn.Close()
+			return
 		}
-		conn.Close()
-		return
+		if msg.ProxyEnv == nil || proxyEnv != nil {
+			break
+		}
+		// The proxy's peer starts its own gob stream after this message.
+		proxyEnv = msg.ProxyEnv
+		dec = gob.NewDecoder(br)
 	}
 
 	if msg.List != nil {
@@ -738,6 +753,11 @@ func acceptConn(reg *registry, conn net.Conn) {
 		conn.Close()
 		return
 	}
+	if msg.Caps != nil {
+		enc.Encode(&proto.ServerMsg{Ack: &proto.Ack{Ok: true, Out: strconv.Itoa(proto.Version)}})
+		conn.Close()
+		return
+	}
 	if msg.HasSession != nil {
 		_, ok := reg.get(msg.HasSession.Name)
 		if ok {
@@ -751,13 +771,18 @@ func acceptConn(reg *registry, conn net.Conn) {
 	if msg.NewSession != nil {
 		// Detached create: spawn the session's owner goroutine without attaching.
 		// Seed a default grid (80x24); the first real attach resizes it.
-		_, err := reg.resolveGroup(msg.NewSession.Name, true, 80, 24, msg.NewSession.Cwd, msg.NewSession.GroupTarget)
+		ns, err := reg.resolveGroup(msg.NewSession.Name, true, 80, 24, msg.NewSession.Cwd, msg.NewSession.GroupTarget)
 		if err != nil {
 			enc.Encode(&proto.ServerMsg{Ack: &proto.Ack{Ok: false, Err: err.Error()}})
 		} else {
-			enc.Encode(&proto.ServerMsg{Ack: &proto.Ack{Ok: true}})
+			// Out names the session, which matters when the name was auto-picked.
+			enc.Encode(&proto.ServerMsg{Ack: &proto.Ack{Ok: true, Out: ns.name}})
 		}
 		conn.Close()
+		return
+	}
+	if msg.Watch != nil {
+		reg.watch(conn, dec, enc)
 		return
 	}
 	if msg.Upgrade != nil {
@@ -831,6 +856,11 @@ func acceptConn(reg *registry, conn net.Conn) {
 		return
 	}
 	if msg.Workspace != nil {
+		// A request that came through `gtmux proxy` and carries no environment
+		// builds with this machine's own agent, never the sender's.
+		if len(msg.Workspace.Env) == 0 && proxyEnv != nil {
+			msg.Workspace.Env = map[string]string{"SSH_AUTH_SOCK": proxyEnv.Env["SSH_AUTH_SOCK"]}
+		}
 		if rep, err := reg.handleWorkspace(msg.Workspace); err != nil {
 			enc.Encode(&proto.ServerMsg{Ack: &proto.Ack{Ok: false, Err: err.Error()}})
 		} else {
@@ -860,7 +890,11 @@ func acceptConn(reg *registry, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	epoch := s.attach(conn, enc, msg.Attach.Cols, msg.Attach.Rows, msg.Attach.StatusCmds, msg.Attach.StatusInterval, msg.Attach.Env, msg.Attach.ReadOnly, msg.Attach.WantSnapshot)
+	env := msg.Attach.Env
+	if len(env) == 0 && proxyEnv != nil {
+		env = proxyEnv.Env
+	}
+	epoch := s.attach(conn, enc, msg.Attach.Cols, msg.Attach.Rows, msg.Attach.StatusCmds, msg.Attach.StatusInterval, env, msg.Attach.ReadOnly, msg.Attach.WantSnapshot)
 
 	for {
 		var m proto.ClientMsg
@@ -879,6 +913,8 @@ func acceptConn(reg *registry, conn net.Conn) {
 			s.events <- copyDragEvent{epoch: epoch, paneID: m.CopyDrag.PaneID, row: m.CopyDrag.Row, col: m.CopyDrag.Col}
 		case m.Preview != nil:
 			s.events <- previewRequestEvent{epoch: epoch, target: m.Preview.Target}
+		case m.Ping != nil:
+			s.events <- pingEvent{epoch: epoch, sent: m.Ping.Sent}
 		case m.Resize != nil:
 			s.events <- clientResize{epoch: epoch, cols: m.Resize.Cols, rows: m.Resize.Rows}
 		case m.SetPaste != nil:

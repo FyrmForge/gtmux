@@ -18,6 +18,9 @@ type ptyBackend struct {
 	mu   sync.Mutex
 	term emu.Terminal
 	raw  []byte // cumulative client output — for observing bytes that bypass the grid (passthrough)
+
+	exited chan struct{} // closed when the client process has exited
+	code   int           // its exit code, valid once exited is closed
 }
 
 func (b *ptyBackend) write(p []byte) error {

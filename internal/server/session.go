@@ -340,6 +340,11 @@ type previewEvent struct {
 	replyCh chan []emu.Line
 }
 
+// snapNowEvent makes the session report its summary to the registry right
+// now instead of on its next tick, then close done. A watch connection sends
+// one to every session so its first snapshot is complete.
+type snapNowEvent struct{ done chan struct{} }
+
 // previewRequestEvent is a client asking for a pane snapshot to paint in place
 // of its window content (proto.PreviewRequest); previewReadyEvent carries a
 // cross-session capture back from the goroutine that fetched it.
@@ -351,6 +356,12 @@ type previewReadyEvent struct {
 	epoch  int
 	target string
 	lines  []emu.Line
+}
+
+// pingEvent is a remote client's keepalive; the reply is a Pong.
+type pingEvent struct {
+	epoch int
+	sent  int64
 }
 type killEvent struct{ replyCh chan struct{} }
 type renameEvent struct {
@@ -4173,6 +4184,14 @@ loop:
 				e.replyCh <- infos
 			case previewEvent:
 				e.replyCh <- paneSnap(e.paneID, e.full)
+			case snapNowEvent:
+				reg.putSnapshot(s.name, buildSnapSession())
+				close(e.done)
+			case pingEvent:
+				// Not through sendTo: a Pong needs no status stamp.
+				if a := attachments[e.epoch]; a != nil {
+					a.queue(&proto.ServerMsg{Pong: &proto.Pong{Sent: e.sent}})
+				}
 			case previewRequestEvent:
 				// The dock re-requests on every cursor move, so a cross-session
 				// capture must not block this goroutine on the peer's (the deadlock

@@ -3,10 +3,10 @@
 package client
 
 import (
+	"bufio"
 	"encoding/gob"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -18,7 +18,9 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/FyrmForge/gtmux/internal/bgcache"
 	"github.com/FyrmForge/gtmux/internal/config"
+	"github.com/FyrmForge/gtmux/internal/emu"
 	"github.com/FyrmForge/gtmux/internal/proto"
 )
 
@@ -224,29 +226,97 @@ func prefixLabel(b byte) string {
 	return string(rune(b))
 }
 
-// Attach is `gtmux attach [-r]`: read-only when ro is set.
+// Attach is `gtmux attach [-r]`: read-only when ro is set. session may name
+// another machine ("devbox:api").
 func Attach(session string, ro bool) error { return RunGroup(session, false, "", ro) }
 
 // RunGroup is Run with a group target: new-session -t <groupTarget> joins that
 // session's group (displays its current windows). readOnly is attach -r.
 func RunGroup(session string, create bool, groupTarget string, readOnly bool) error {
-	// Refuse to attach to a session on the SAME server from inside one of its
-	// own panes — that renders a session into itself. $GTMUX is "sock,pid,name"
-	// (set on every spawned pane, pane.go); compare only the socket so attaching
-	// to a DIFFERENT server (other -S socket, a remote one) still works. tmux
-	// does the same and points at unsetting the var to force it.
-	if g := os.Getenv("GTMUX"); g != "" {
-		if sock, _, _ := strings.Cut(g, ","); sock == proto.SockPath() {
-			return fmt.Errorf("sessions should be nested with care, unset $GTMUX to force")
-		}
-	}
+	return runGroup(session, create, groupTarget, readOnly, "")
+}
 
-	if err := ensureServer(); err != nil {
+// AttachReturn is `gtmux attach <target> --return <previous>`: the way back
+// after a sign-in or install that had to happen in a plain terminal. If the
+// attach fails before the session is shown, the error is printed and, once
+// Enter is pressed, the client attaches to previous instead.
+func AttachReturn(session string, ro bool, previous string) error {
+	return runGroup(session, false, "", ro, previous)
+}
+
+// backToReturn reports why an attach failed, waits for Enter so it can be
+// read, then attaches to ret. ret is not itself given a way back: no loop.
+func backToReturn(cause error, ret string, ro bool) error {
+	fmt.Fprintln(os.Stderr, cause)
+	fmt.Fprintf(os.Stderr, "press Enter to go back to %s\n", ret)
+	bufio.NewReader(os.Stdin).ReadString('\n')
+	return runGroup(ret, false, "", ro, "")
+}
+
+func runGroup(session string, create bool, groupTarget string, readOnly bool, ret string) error {
+	var m machine
+	var err error
+	if create && groupTarget == "" {
+		m, session, err = newTarget(session)
+	} else {
+		m, session, err = cliTarget(session)
+	}
+	if err != nil {
+		return err
+	}
+	// The first connection to a remote may prompt (password, host key), so it
+	// is made now, before raw mode takes the terminal. A remote needs no local
+	// daemon, and the nesting check below is about the local one only. With a
+	// return target every check that can fail also runs here, because once the
+	// terminal is raw the stdin reader owns it and Enter can no longer be read.
+	var next io.ReadWriteCloser // a connection already open for the loop to use
+	first := func() error {
+		if isRemote(m) {
+			c, err := dialMode(m, true)
+			if err != nil {
+				return err
+			}
+			next = c
+		} else {
+			// Refuse to attach to a session on the SAME server from inside one of its
+			// own panes, that renders a session into itself. $GTMUX is "sock,pid,name"
+			// (set on every spawned pane, pane.go); compare only the socket so attaching
+			// to a DIFFERENT server (other -S socket, a remote one) still works. tmux
+			// does the same and points at unsetting the var to force it.
+			if nestedLocal() {
+				return fmt.Errorf("sessions should be nested with care, unset $GTMUX to force")
+			}
+			if err := ensureServer(); err != nil {
+				return err
+			}
+		}
+		if ret != "" {
+			var err error
+			if session == "" { // the sidebar header: land somewhere once signed in
+				session, err = pickSession(m)
+			} else {
+				_, err = oneShotMode(m, &proto.ClientMsg{HasSession: &proto.HasSessionRequest{Name: session}}, isRemote(m))
+			}
+			if err != nil && next != nil {
+				next.Close()
+				next = nil
+			}
+			return err
+		}
+		return nil
+	}
+	if err := first(); err != nil {
+		if ret != "" {
+			return backToReturn(err, ret, readOnly)
+		}
 		return err
 	}
 
 	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
 	if err != nil {
+		if next != nil {
+			next.Close()
+		}
 		return err
 	}
 	// restoreTerm undoes raw mode and mouse reporting so the pane stays usable.
@@ -288,6 +358,21 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 	// covers swapping the encoder out on a session-switch reconnect.
 	var encMu sync.Mutex
 	var rawEnc *gob.Encoder
+	// Read by the widget hook goroutine, written by the reconnect loop.
+	var curMachine atomic.Pointer[machine]
+	m0 := m
+	curMachine.Store(&m0)
+	// The live config, for dispatch and the hooks (cliCfg is the attach-time one).
+	var liveCfg atomic.Pointer[config.ClientConfig]
+	cfg0 := cliCfg
+	liveCfg.Store(&cfg0)
+	// offline is set while a lost remote connection is being redialled: sends
+	// are dropped (rawEnc is nil) and only detach is honoured, via sw.
+	var offline atomic.Bool
+	// lastCross is where `switch-client -l` goes when the last switch changed
+	// machine. A switch within one machine clears it: that machine's server
+	// remembers its own last session.
+	var lastCross atomic.Pointer[lastSwitch]
 	send := func(msg *proto.ClientMsg) error {
 		encMu.Lock()
 		defer encMu.Unlock()
@@ -303,6 +388,104 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 	// locally (client-owned copy-mode) instead of forwarding them to the server.
 	var compMu sync.Mutex
 	var comp *compositor
+	// say puts a notice on the status row; ttl > 0 takes it down again after.
+	say := func(text string, ttl time.Duration) {
+		compMu.Lock()
+		defer compMu.Unlock()
+		if comp == nil {
+			return
+		}
+		comp.notice = text
+		os.Stdout.Write(comp.redraw())
+		if ttl > 0 {
+			time.AfterFunc(ttl, func() {
+				compMu.Lock()
+				defer compMu.Unlock()
+				if comp != nil && comp.notice == text {
+					comp.notice = ""
+					os.Stdout.Write(comp.redraw())
+				}
+			})
+		}
+	}
+	// liveName is the name the attached session has now (it may have been
+	// renamed since attach), "" before the first status arrives.
+	liveName := func() string {
+		compMu.Lock()
+		defer compMu.Unlock()
+		if comp != nil && comp.status != nil {
+			return comp.status.Vars["session"]
+		}
+		return ""
+	}
+	// fd watches every configured machine in the background (none without
+	// hosts). Its widget repaint and preview paint take compMu, so they run
+	// from its goroutines, never under compMu.
+	fd := newFeeds(dial, func() {
+		compMu.Lock()
+		defer compMu.Unlock()
+		if comp != nil {
+			os.Stdout.Write(comp.retick())
+		}
+	}, func(full string, lines []emu.Line) {
+		compMu.Lock()
+		defer compMu.Unlock()
+		if comp != nil && comp.setPreview(full, lines) {
+			os.Stdout.Write(comp.redraw())
+		}
+	})
+	defer fd.close()
+	fd.setAgents(binds0.Agents)
+	sw := &switcher{
+		dial: dial,
+		ensure: func() error {
+			if nestedLocal() {
+				return fmt.Errorf("sessions should be nested with care, unset $GTMUX to force")
+			}
+			return ensureServer()
+		},
+		say:     say,
+		restore: restoreTerm,
+		// leave hands the terminal to `gtmux attach <to>:<session> --return <here>`
+		// so ssh can ask for a password or a host key. exec, not an in-process
+		// attach: this process's stdin reader is parked in a blocking Read and
+		// would take the first keystroke (see runAction in workspace.go).
+		leave: func(to machine, session string) error {
+			self, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			argv := []string{"gtmux", "attach", qualify(to, session)}
+			if readOnly {
+				argv = append(argv, "-r")
+			}
+			if n := liveName(); n != "" {
+				argv = append(argv, "--return", qualify(*curMachine.Load(), n))
+			}
+			compMu.Lock()
+			if comp != nil {
+				os.Stdout.Write(comp.restoreTitle())
+				os.Stdout.Write(comp.restoreKitty())
+				os.Stdout.Write(comp.restoreCursor())
+			}
+			compMu.Unlock()
+			fd.close()
+			restoreTerm()
+			os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
+			return syscall.Exec(self, argv, os.Environ())
+		},
+	}
+	defer sw.detach()
+	// wsCache serves the workspace picker for a machine that is not local.
+	wsCache := bgcache.New(2 * time.Second)
+	repaintModal := func() {
+		compMu.Lock()
+		defer compMu.Unlock()
+		if comp != nil && comp.modal != nil {
+			comp.modal.rerender()
+			os.Stdout.Write(comp.redraw())
+		}
+	}
 	// On exit, restore the outer terminal's title if set-titles pushed one, pop
 	// any extended-keys kitty entry we pushed, and undo the finder's bar cursor.
 	defer func() {
@@ -333,6 +516,7 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 					m["pane"] = comp.status.Vars["pane_id"]
 				}
 				if comp != nil {
+					m["machine"] = comp.machine
 					m["prefix"] = prefixLabel(curBinds().Prefix)
 					m["mode"] = comp.mode()
 					m["mode_info"] = comp.modeInfo()
@@ -370,7 +554,22 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 				}
 				return ""
 			},
-			Workspace: workspaceQuery,
+			Hosts: func() []config.HostView {
+				return fd.view(liveCfg.Load().Hosts, *curMachine.Load())
+			},
+			// The picker lists the machine a new session would open on. Called
+			// under compMu, so anything that is not this laptop goes through the
+			// cache and never waits for ssh.
+			Workspace: func(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
+				cur, cfg := *curMachine.Load(), liveCfg.Load()
+				to := newHost(cfg.Hosts, cfg.NewSessionHost, cur)
+				if !sameMachine(to, cur) { // the session in the request lives elsewhere
+					r := *req
+					r.Session = ""
+					req = &r
+				}
+				return workspaceHook(wsCache, to, isRemote(to) || isRemote(cur), req, repaintModal, func(err error) { say(err.Error(), noticeTTL) })
+			},
 		}
 	}
 	installHooks(binds0)
@@ -388,6 +587,9 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 	// applyCfg swaps in a freshly-derived config and repaints. Caller holds
 	// cfgMu; takes compMu for the compositor swap (order: cfgMu → compMu).
 	applyCfg := func(newCfg config.ClientConfig, newBinds *config.ClientBinds) {
+		liveCfg.Store(&newCfg)
+		fd.setAgents(newBinds.Agents)
+		fd.reconcile(newCfg.Hosts, *curMachine.Load())
 		installHooks(newBinds)
 		bindsPtr.Store(newBinds)
 		reported := false
@@ -498,8 +700,110 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 	// runOps off the input goroutine; fine unless that command switches key
 	// tables. Route through a channel to the input goroutine if that ever bites.
 	var runOps func([]config.BindOp)
+	// routeAction is the one place a command that names another machine is
+	// caught: every keybind, Lua op, prompt, picker, palette entry and hook ends
+	// in dispatch. It returns the action to go on with (a machine prefix for the
+	// attached machine stripped) and whether it was taken over here.
+	routeAction := func(action []string) ([]string, bool) {
+		if len(action) == 0 {
+			return action, false
+		}
+		cfg, cur := liveCfg.Load(), *curMachine.Load()
+		plain := func(r route) {
+			sw.start(r.to, "connecting "+machineLabel(r.to), r.session, func() (string, error) { return checkSession(r) })
+		}
+		switch action[0] {
+		case "switch-client", "switch-session":
+			if isLast(action) {
+				if l := lastCross.Load(); l != nil {
+					plain(route{to: l.m, session: l.session})
+					return action, true
+				}
+				return action, false
+			}
+			r, cross, act := routeSwitch(action, cfg.Hosts, cur)
+			if !cross {
+				return act, false
+			}
+			plain(r)
+			return action, true
+		case "new-session":
+			to, name, dir, cross, act := routeNewSession(action, *cfg, cur)
+			if !cross {
+				return act, false
+			}
+			if dir == "" && !isRemote(to) {
+				dir = cwd
+			}
+			sw.start(to, "connecting "+machineLabel(to), "", func() (string, error) { return createSession(to, name, dir) })
+			return action, true
+		case "connect-machine":
+			// The sidebar header of a machine that is not online. Sign in,
+			// install and update need a terminal; offline just tries again.
+			if len(action) != 2 {
+				return action, true
+			}
+			m, ok := machineByName(action[1], cfg.Hosts, cur)
+			if !ok {
+				say("no such machine "+action[1], noticeTTL)
+				return action, true
+			}
+			switch fd.status(m) {
+			case statusLogin, statusNotInstalled, statusVersion:
+				if !isRemote(m) { // an old local daemon: attaching works, upgrading is the fix
+					say(localOldReason, noticeTTL)
+					break
+				}
+				if err := sw.leave(m, ""); err != nil {
+					say(err.Error(), noticeTTL)
+				}
+			case statusOnline:
+			default:
+				label := machineLabel(m)
+				say("connecting "+label, 0)
+				go func() {
+					defer guardPanic(restoreTerm)
+					c, err := dial(m)
+					if err != nil {
+						_, reason := feedStatusOf(err)
+						say(label+": "+reason, noticeTTL)
+					} else {
+						c.Close()
+						say("", 0)
+					}
+					fd.kick(m)
+				}()
+			}
+			return action, true
+		case "workspace-open", "workspace-new":
+			if len(action) != map[string]int{"workspace-open": 3, "workspace-new": 6}[action[0]] {
+				return action, false
+			}
+			to := newHost(cfg.Hosts, cfg.NewSessionHost, cur)
+			if sameMachine(to, cur) {
+				return action, false
+			}
+			req := workspaceRequest(action, !isRemote(to))
+			sw.start(to, "opening "+req.Project+" on "+machineLabel(to), "", func() (string, error) {
+				rep, err := workspaceQuery(to, req)
+				if err != nil {
+					return "", err
+				}
+				return rep.Session, nil
+			})
+			return action, true
+		}
+		return action, false
+	}
 	dispatch := func(action []string) {
+		action, taken := routeAction(action)
+		if taken {
+			return
+		}
 		switch {
+		case offline.Load() && len(action) > 0 && (action[0] == "detach" || action[0] == "detach-client"):
+			// The server that would do the detaching is out of reach.
+			sw.detach()
 		case len(action) > 0 && action[0] == "source-file":
 			reloadConfig(action[1:])
 		case len(action) > 0 && (action[0] == "bind-key" || action[0] == "unbind-key"):
@@ -700,18 +1004,30 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 					// it still matches (a stale capture for a row the cursor has
 					// left is dropped). "" just clears, no round-trip.
 					ask := false
+					hosts, cur := liveCfg.Load().Hosts, *curMachine.Load()
+					pm, local, cross := previewTarget(*op.Preview, hosts, cur)
+					want := *op.Preview
+					if !cross {
+						want = local
+					}
 					compMu.Lock()
 					// Preview is dock-scoped: a request from a chunk whose last key
 					// already handed focus back (Enter/Escape) must not re-paint over
 					// the panes you just returned to. Clearing is always allowed.
 					if comp != nil && (*op.Preview == "" || comp.focusedDock != nil) {
-						comp.wantPreview(*op.Preview)
+						comp.wantPreview(want)
 						os.Stdout.Write(comp.redraw())
-						ask = *op.Preview != ""
+						ask = want != ""
 					}
 					compMu.Unlock()
-					if ask {
-						send(&proto.ClientMsg{Preview: &proto.PreviewRequest{Target: *op.Preview}})
+					switch {
+					case !ask:
+					case cross:
+						// Another machine answers over its own watch connection;
+						// the reply paints only if the cursor is still on it.
+						fd.preview(pm, local, want)
+					default:
+						send(&proto.ClientMsg{Preview: &proto.PreviewRequest{Target: want}})
 					}
 				} else if op.ToggleDock != "" {
 					// Visibility toggle changes the window's usable size, so the
@@ -1249,13 +1565,84 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 	}()
 
 	target := session
-	// create applies only to the first attach; the loop clears it on a
-	// session-switch reconnect, which always targets an existing session.
-	for {
-		conn, err := net.Dial("unix", proto.SockPath())
-		if err != nil {
-			return fmt.Errorf("connect to gtmux server (is it running?): %w", err)
+	rejoin := false // this attach re-enters a session after a lost connection
+	// A remote link that dropped is redialled before the next attach. streak
+	// counts attaches in a row that died before showing a frame, and wait is the
+	// pause before redialling, so a server that accepts and hangs up at once is
+	// not hammered.
+	relinking := false
+	streak := 0
+	var wait time.Duration
+	// paint shows a notice over the last frame, or on a bare screen when there
+	// is none yet.
+	paint := func(text string) {
+		compMu.Lock()
+		defer compMu.Unlock()
+		if comp == nil {
+			os.Stdout.Write([]byte("\x1b[H\x1b[2K" + text))
+			return
 		}
+		comp.netMsg = text
+		os.Stdout.Write(comp.redraw())
+	}
+	// relink redials m until it works, a switch to another machine becomes
+	// ready, or the user detaches.
+	relink := func() (io.ReadWriteCloser, error) {
+		encMu.Lock()
+		rawEnc = nil // input is dropped, never queued
+		encMu.Unlock()
+		offline.Store(true)
+		defer offline.Store(false)
+		defer sw.online()
+		return reconnectAfter(wait, m, dial, paint, sw.offline())
+	}
+	// adopt makes a ready handoff the connection to attach on.
+	adopt := func(p *handoff) {
+		prev := liveName()
+		if prev == "" {
+			prev = target
+		}
+		lastCross.Store(&lastSwitch{m: m, session: prev})
+		m, target, next = p.m, p.session, p.conn
+		create, rejoin, relinking, streak, wait = false, false, false, 0, 0
+	}
+	leaveScreen := func() { os.Stdout.Write([]byte("\x1b[2J\x1b[H")) }
+	// create applies only to the first attach; the loop clears it on a
+	// session-switch or reconnect, which always targets an existing session.
+	for {
+		// A later change of machine (switching between machines from inside the
+		// client) sets m, and next, here; everything below follows m.
+		cur := m
+		curMachine.Store(&cur)
+		fd.reconcile(liveCfg.Load().Hosts, cur)
+		remote := isRemote(m)
+		conn := next
+		next = nil
+		if conn == nil && !relinking {
+			if conn, err = dial(m); err != nil {
+				if !remote {
+					return err
+				}
+				conn, relinking = nil, true
+			}
+		}
+		if conn == nil {
+			conn, err = relink()
+			relinking, wait = false, 0
+			if err == errDetached {
+				if p := sw.take(); p != nil {
+					adopt(p)
+					continue
+				}
+				leaveScreen()
+				return nil
+			}
+			if err != nil {
+				leaveScreen()
+				return err
+			}
+		}
+		sw.setLive(conn)
 		dec := gob.NewDecoder(conn)
 		encMu.Lock()
 		rawEnc = gob.NewEncoder(conn)
@@ -1266,22 +1653,38 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 			cols, rows = 80, 24
 		}
 		// Send the client environment so the server can refresh its
-		// update-environment vars into the session (server picks which).
-		env := map[string]string{}
-		for _, kv := range os.Environ() {
-			if i := strings.IndexByte(kv, '='); i > 0 {
-				env[kv[:i]] = kv[i+1:]
+		// update-environment vars into the session (server picks which). Never
+		// to a remote: the laptop's environment can hold secrets, and the proxy
+		// supplies that machine's own.
+		var env map[string]string
+		attachCwd := ""
+		if !remote {
+			attachCwd = cwd
+			env = map[string]string{}
+			for _, kv := range os.Environ() {
+				if i := strings.IndexByte(kv, '='); i > 0 {
+					env[kv[:i]] = kv[i+1:]
+				}
 			}
 		}
-		if err := send(&proto.ClientMsg{Attach: &proto.Attach{Session: target, Cols: contentCols(cols, cliCfg.Widgets, cliCfg.PaneBorders), Rows: contentRows(rows, cols, cliCfg.StatusLines, cliCfg.Widgets, cliCfg.PaneBorders), Cwd: cwd, Create: create, GroupTarget: groupTarget, ReadOnly: readOnly, StatusCmds: serverCmds, StatusInterval: cliCfg.StatusInterval, Env: env, WantSnapshot: wantSnapshot(cliCfg.Widgets)}}); err != nil {
+		if err := send(&proto.ClientMsg{Attach: &proto.Attach{Session: target, Cols: contentCols(cols, cliCfg.Widgets, cliCfg.PaneBorders), Rows: contentRows(rows, cols, cliCfg.StatusLines, cliCfg.Widgets, cliCfg.PaneBorders), Cwd: attachCwd, Create: create, GroupTarget: groupTarget, ReadOnly: readOnly, StatusCmds: serverCmds, StatusInterval: cliCfg.StatusInterval, Env: env, WantSnapshot: wantSnapshot(cliCfg.Widgets)}}); err != nil {
 			conn.Close()
-			return err
+			if !remote {
+				return err
+			}
+			// The link broke before the attach got through: try again.
+			streak++
+			wait, relinking, rejoin = backoffFor(streak), true, true
+			continue
 		}
 		// OSC 2: set the terminal window title to the session name, mirroring
 		// set-titles/set-titles-string in the user's tmux config.
 		os.Stdout.Write([]byte(fmt.Sprintf("\x1b]2;%s\x07", target)))
-		os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
-
+		// A rejoin after an outage keeps the old frame on screen until the new
+		// one paints over it; a fresh attach starts from a clean screen.
+		if !rejoin {
+			os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
+		}
 		// Fresh compositor per connection: pane IDs and layout belong to
 		// the session just attached, not the previous one. Pop any extended-keys
 		// kitty entry the old session pushed first (the exit defer won't — a
@@ -1303,6 +1706,7 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 			}
 		}
 		comp = newCompositor()
+		comp.machine = machineKey(m)
 		comp.cfg = cliCfg
 		comp.prose = prose
 		comp.setPhysical(cols, rows)
@@ -1321,7 +1725,80 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 			// about the override; re-report from the visible set (as toggle_dock does).
 			send(&proto.ClientMsg{Resize: &proto.Resize{Cols: rc, Rows: rr}})
 		}
+		// A remote link is watched: a pinger keeps traffic flowing, a watchdog
+		// closes a link that has gone silent. Both end with the connection, in
+		// endLink below; neither is left running into the next iteration.
+		var mon linkMon
+		mon.recv(time.Now())
+		linkDone := make(chan struct{})
+		var linkWG sync.WaitGroup
+		endLink := func(checkExit bool) (lost bool) {
+			close(linkDone)
+			if sc, ok := conn.(*sshConn); ok && checkExit {
+				// EOF alone cannot tell a detach from a dropped network. If ssh
+				// exits by itself with 0 the far side closed the connection on
+				// purpose; anything else (or still running) means it was lost.
+				lost = sc.stop(cleanGrace) != 0
+			}
+			conn.Close() // also frees a send() stuck on a full pipe
+			linkWG.Wait()
+			return lost
+		}
+		if remote {
+			linkWG.Add(2)
+			go func() {
+				defer linkWG.Done()
+				defer guardPanic(restoreTerm)
+				tk := time.NewTicker(pingEvery)
+				defer tk.Stop()
+				for {
+					select {
+					case <-linkDone:
+						return
+					case <-tk.C:
+					}
+					// send can block on a full pipe; closing conn releases it.
+					if send(&proto.ClientMsg{Ping: &proto.Ping{Sent: mon.pinged(time.Now())}}) != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer linkWG.Done()
+				defer guardPanic(restoreTerm)
+				tk := time.NewTicker(time.Second)
+				defer tk.Stop()
+				shown := ""
+				for {
+					select {
+					case <-linkDone:
+						return
+					case <-tk.C:
+					}
+					lagging, dead := mon.health(time.Now())
+					if dead {
+						conn.Close() // the decode loop sees the error and reconnects
+						return
+					}
+					note := ""
+					if lagging {
+						note = "lagging " + machineName(cur)
+					}
+					if note != shown {
+						shown = note
+						compMu.Lock()
+						if comp != nil {
+							comp.netMsg = note
+							os.Stdout.Write(comp.redraw())
+						}
+						compMu.Unlock()
+					}
+				}
+			}()
+		}
 		switchTo := ""
+		gotFrame := false // the first layout arrived: this connection really showed the session
+		again := false    // attach again at once, without create
 		var decodeErr error
 		// applyHookOps runs the ops a gtmux.on callback recorded (command-exited /
 		// program-changed / alerts): a pane:set_border override on the compositor,
@@ -1352,10 +1829,23 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 				}
 				break
 			}
+			mon.recv(time.Now())
+			if msg.Pong != nil {
+				mon.ponged(msg.Pong.Sent, time.Now())
+				continue
+			}
 			if msg.Ack != nil && !msg.Ack.Ok {
+				if rejoin && create && strings.HasPrefix(msg.Ack.Err, "duplicate session") {
+					// The create got through before the link broke.
+					create, again = false, true
+					break
+				}
 				// Attach rejected (no such session / duplicate): abort; the
 				// deferred term.Restore runs and main prints this to stderr.
-				conn.Close()
+				endLink(false)
+				if rejoin {
+					return fmt.Errorf("%s: session %q is gone, it ended while the connection was down (%s)", machineName(cur), target, msg.Ack.Err)
+				}
 				return fmt.Errorf("%s", msg.Ack.Err)
 			}
 			if msg.SwitchSession != "" {
@@ -1407,6 +1897,7 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 			}
 			compMu.Lock()
 			out := comp.apply(&msg)
+			gotFrame = gotFrame || comp.layout != nil
 			respAct := comp.responsiveAction()
 			alerts := comp.drainAlerts()
 			progChanges := comp.drainProgramChanges()
@@ -1443,12 +1934,43 @@ func RunGroup(session string, create bool, groupTarget string, readOnly bool) er
 				applyHookOps(curBinds().RunAgentState(ac.session, ac.window, ac.pane, ac.command, ac.state))
 			}
 		}
-		conn.Close()
-		if switchTo == "" {
-			os.Stdout.Write([]byte("\x1b[2J\x1b[H"))
+		p := sw.take()
+		lost := endLink(remote && switchTo == "" && p == nil && !again)
+		switch {
+		case p != nil:
+			adopt(p)
+			continue
+		case switchTo != "":
+			if switchTo != liveName() { // the same name is a server restart
+				lastCross.Store(nil)
+			}
+			target = switchTo
+			create, rejoin = false, false
+			continue
+		}
+		lost = lost || (remote && !gotFrame)
+		if !lost && !again {
+			leaveScreen()
 			return decodeErr
 		}
-		target = switchTo
-		create = false
+		// The connection dropped: keep the last frame, say so, and retry. The
+		// session may have been renamed meanwhile, so rejoin by its current name.
+		if gotFrame {
+			streak = 0
+			if n := liveName(); n != "" {
+				target = n
+			}
+		} else if !again {
+			if create && target == "" {
+				leaveScreen()
+				return fmt.Errorf("%s: the connection dropped while creating a session; it may exist now (see gtmux ls %s:)", machineLabel(m), machineLabel(m))
+			}
+			streak++
+		}
+		wait = 0
+		if streak > 0 {
+			wait = backoffFor(streak)
+		}
+		relinking, rejoin = true, true
 	}
 }

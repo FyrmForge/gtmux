@@ -4,6 +4,21 @@
 
 gtmux.options.mouse = true
 gtmux.options.mode_keys = "vi" -- copy-mode keytable: "vi" or "emacs"
+-- Other machines the client can reach over ssh, listed in this order. name is
+-- required (not "local", no ":"); host defaults to name; user, port, key and
+-- hostname are optional. forward_agent = true forwards your ssh agent there
+-- (default false). hostname is the machine's own hostname, for when it matches
+-- neither name nor the first label of host: an entry that names the machine
+-- you are on is reached locally, so one config can be shared between machines.
+-- gtmux.hosts{
+--   { name = "devbox", host = "devbox.example.net" },
+--   { name = "gpu-box", host = "10.0.0.5", user = "alice", port = 22, key = "~/.ssh/id_ed25519" },
+-- }
+-- Where new sessions open: "local" (default), "current" (the machine you are
+-- looking at) or a name from gtmux.hosts. gtmux.hostname is this machine's
+-- short hostname, handy for per-machine settings in a shared config.
+-- gtmux.options.new_session_host = "local"
+-- if gtmux.hostname == "laptop" then gtmux.options.new_session_host = "devbox" end
 -- Line-number gutter in copy-mode: "off", "absolute" (index into the frozen
 -- snapshot, oldest scrollback line = 1) or "relative" (distance from the
 -- cursor line, which shows 0).
@@ -553,7 +568,10 @@ end)
 -- function taking an options table (see the module's header for the fields).
 -- gtmux.sidebar: left dock listing every session with its agent panes nested
 -- beneath; click a row to go there, or focus it and it's the session switcher
--- (j/k, the pane area previews the row, Enter commits). Pair it with a toggle
+-- (j/k, the pane area previews the row, Enter commits). With gtmux.hosts{...}
+-- above it grows one section per machine, headed by its name (this laptop by
+-- its hostname); Enter on a header goes to the last session you used there, or
+-- starts the sign-in / install when that machine needs it. Pair it with a toggle
 -- bind, and point prefix+s at it:
 -- require("gtmux.sidebar"){ size = 25, min_cols = 110 }
 -- gtmux.bind("B", function() gtmux.toggle_dock("sidebar") end)

@@ -228,6 +228,34 @@ func (c *Client) SpawnTTY(cols, rows int, verb, arg string, extra ...string) *Cl
 	return &Client{t: c.t, srv: c.srv, be: be, cols: cols, rows: rows}
 }
 
+// SpawnTTYEnv is SpawnTTY with extra environment (KEY=VALUE, later entries win
+// over the harness's own, such as GTMUX_SOCK), for a client that must reach a
+// server some other way, e.g. through a fake ssh.
+func (c *Client) SpawnTTYEnv(cols, rows int, env []string, verb, arg string, extra ...string) *Client {
+	c.t.Helper()
+	be := c.srv.ptyAttachEnv(c.t, env, verb, arg, cols, rows, extra...)
+	return &Client{t: c.t, srv: c.srv, be: be, cols: cols, rows: rows}
+}
+
+// Sock is this test's server socket and ConfigDir its XDG_CONFIG_HOME.
+func (c *Client) Sock() string      { return c.srv.sock }
+func (c *Client) ConfigDir() string { return c.srv.cfgDir }
+
+// WaitExit waits for a SpawnTTY client process to exit and returns its exit
+// code. Pty backend only.
+func (c *Client) WaitExit(timeout time.Duration) (code int, exited bool) {
+	pb, ok := c.be.(*ptyBackend)
+	if !ok {
+		c.t.Fatal("WaitExit: pty backend only")
+	}
+	select {
+	case <-pb.exited:
+		return pb.code, true
+	case <-time.After(timeout):
+		return 0, false
+	}
+}
+
 // AttachSession attaches an 80x24 client to a different session name (created
 // on demand) — for choose-session / multi-session tests.
 func (c *Client) AttachSession(name string) *Client {
@@ -267,6 +295,16 @@ func (c *Client) Run(args ...string) string {
 	return string(out)
 }
 
+// RunEnv is Run with extra environment (see SpawnTTYEnv), returning the output
+// and the exit error.
+func (c *Client) RunEnv(env []string, args ...string) (string, error) {
+	c.t.Helper()
+	cmd := exec.Command(c.srv.bin, args...)
+	cmd.Env = append(append(os.Environ(), "GTMUX_SOCK="+c.srv.sock, "XDG_CONFIG_HOME="+c.srv.cfgDir), env...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
 // RunErr invokes a gtmux CLI subcommand and returns its exit error (nil on exit
 // 0) — for commands whose contract is the exit code, like has-session.
 func (c *Client) RunErr(args ...string) error {
@@ -303,18 +341,27 @@ func (s *serverProc) attach(t *testing.T, sess string, cols, rows int, create bo
 // ptyAttach spawns the client subprocess on a local pty and starts feeding
 // its output into a fresh emu.Terminal.
 func (s *serverProc) ptyAttach(t *testing.T, verb, sess string, cols, rows int, extra ...string) backend {
+	return s.ptyAttachEnv(t, nil, verb, sess, cols, rows, extra...)
+}
+
+func (s *serverProc) ptyAttachEnv(t *testing.T, env []string, verb, sess string, cols, rows int, extra ...string) backend {
 	t.Helper()
 	cmd := exec.Command(s.bin, append([]string{verb, sess}, extra...)...)
-	cmd.Env = append(os.Environ(), "GTMUX_SOCK="+s.sock, "XDG_CONFIG_HOME="+s.cfgDir)
+	cmd.Env = append(append(os.Environ(), "GTMUX_SOCK="+s.sock, "XDG_CONFIG_HOME="+s.cfgDir), env...)
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 	if err != nil {
 		t.Fatalf("start client: %v", err)
 	}
-	b := &ptyBackend{ptmx: ptmx, term: emu.New(emu.WithSize(geom.Vec2{R: rows, C: cols}))}
+	b := &ptyBackend{ptmx: ptmx, term: emu.New(emu.WithSize(geom.Vec2{R: rows, C: cols})), exited: make(chan struct{})}
 	go b.readLoop()
+	go func() {
+		cmd.Wait()
+		b.code = cmd.ProcessState.ExitCode()
+		close(b.exited)
+	}()
 	t.Cleanup(func() {
 		cmd.Process.Kill()
-		cmd.Wait()
+		<-b.exited // reaped by the goroutine above
 		ptmx.Close()
 	})
 	return b

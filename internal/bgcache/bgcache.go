@@ -40,6 +40,12 @@ func (c *Cache) SetTTL(ttl time.Duration) {
 // kicks off fetch in the background when the value is stale. One fetch per
 // key at a time.
 func (c *Cache) Get(key string, fetch func() string) string {
+	return c.GetThen(key, fetch, nil)
+}
+
+// GetThen is Get that also calls fresh, when non-nil, after a refresh it
+// started has stored its value, so a caller can repaint what it shows.
+func (c *Cache) GetThen(key string, fetch func() string, fresh func()) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.m[key]
@@ -54,6 +60,9 @@ func (c *Cache) Get(key string, fetch func() string) string {
 			c.mu.Lock()
 			e.val, e.at, e.running = v, time.Now(), false
 			c.mu.Unlock()
+			if fresh != nil {
+				fresh()
+			}
 		}()
 	}
 	return e.val

@@ -15,12 +15,23 @@ import (
 // NewDetached is `gtmux new -d`: create a session without attaching (tmux's
 // new-session -d), auto-starting the daemon first. The session runs on its own
 // goroutine, ready for `gtmux run <name> ...` to build it and a later attach.
-func NewDetached(name, groupTarget string) error {
-	if err := ensureServer(); err != nil {
+func NewDetached(target, groupTarget string) error {
+	resolve := newTarget
+	if groupTarget != "" { // a group lives on the machine that has the group
+		resolve = cliTarget
+	}
+	m, name, err := resolve(target)
+	if err != nil {
 		return err
 	}
-	cwd, _ := os.Getwd()
-	_, err := oneShot(&proto.ClientMsg{NewSession: &proto.NewSessionRequest{Name: name, Cwd: cwd, GroupTarget: groupTarget}})
+	cwd := "" // a remote session starts in that machine's own home
+	if !isRemote(m) {
+		if err := ensureServer(); err != nil {
+			return err
+		}
+		cwd, _ = os.Getwd()
+	}
+	_, err = oneShotMode(m, &proto.ClientMsg{NewSession: &proto.NewSessionRequest{Name: name, Cwd: cwd, GroupTarget: groupTarget}}, isRemote(m))
 	return err
 }
 

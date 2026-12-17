@@ -357,6 +357,10 @@ Extend `internal/format` (stays pure, no shell) with tmux's operators:
   via `SwitchSession` (the proven switch-session idiom) instead of closing their
   conns. Tests: `TestDestroyUnattached`, `TestDetachOnDestroy`.
 
+- [x] **Multiple machines** (gtmux-native, no tmux equivalent): one client, a
+  server per machine over `ssh`, targets `machine:session`, sidebar sections,
+  `gtmux deploy`. See README "Several machines".
+
 ## Tier 7: monitoring & alerts
 
 - [x] **Activity/bell detection**: output on a non-current window sets its

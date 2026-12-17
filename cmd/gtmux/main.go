@@ -27,6 +27,8 @@ Commands:
   kill, kill-session <session>          kill one session
   has-session, has <session>            exit 0 if the session exists, else non-zero
   kill-server                           shut down the daemon and all sessions
+  proxy                                 serve one stdio connection to the daemon (run by ssh)
+  deploy <machine>                      copy this gtmux to a remote machine and upgrade its server
   upgrade                               re-exec the daemon into the installed binary, sessions kept
   init-config [--force]                 write default server.lua + client.lua to ~/.config/gtmux
   workspace, ws [<ws> [<project>]]      project picker / open a project (clones if needed)
@@ -67,8 +69,16 @@ func main() {
 			}
 		}
 		err = server.Run(resume)
+	case "proxy":
+		err = client.Proxy()
 	case "upgrade":
 		err = client.Upgrade()
+	case "deploy":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: gtmux deploy <machine>")
+			os.Exit(1)
+		}
+		err = client.Deploy(os.Args[2])
 	case "new", "new-session":
 		// new-session [<name>] [-d] [-t <group>]: -d creates without attaching
 		// (build via `run`, attach later); -t joins a group. Name is the first
@@ -91,17 +101,26 @@ func main() {
 		}
 	case "a","attach":
 		// attach [-r] [<session>]: -r is read-only; first non-flag is the name.
-		readOnly, name := false, ""
+		// --return <target>: where to go if this attach fails (set by the client
+		// when it hands the terminal over for a sign-in).
+		readOnly, name, ret := false, "", ""
 		for i := 2; i < len(os.Args); i++ {
 			if os.Args[i] == "-r" {
 				readOnly = true
+			} else if os.Args[i] == "--return" && i+1 < len(os.Args) {
+				ret = os.Args[i+1]
+				i++
 			} else if !strings.HasPrefix(os.Args[i], "-") && name == "" {
 				name = os.Args[i]
 			}
 		}
-		err = client.Attach(name, readOnly)
+		if ret != "" {
+			err = client.AttachReturn(name, readOnly, ret)
+		} else {
+			err = client.Attach(name, readOnly)
+		}
 	case "list", "ls":
-		err = client.List()
+		err = client.List(session)
 	case "kill-session", "kill":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "usage: gtmux kill-session <session>")
@@ -123,7 +142,7 @@ func main() {
 			os.Exit(1)
 		}
 		var out string
-		out, err = client.Command(os.Args[2], os.Args[3:])
+		out, err = client.RunOn(os.Args[2], os.Args[3:])
 		if err == nil && out != "" {
 			fmt.Println(out)
 		}

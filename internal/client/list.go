@@ -3,14 +3,18 @@ package client
 import (
 	"encoding/gob"
 	"fmt"
-	"net"
 
 	"github.com/FyrmForge/gtmux/internal/proto"
 )
 
 // List asks the server for its live sessions and prints them, one per line.
-func List() error {
-	sessions, err := listSessions()
+// target "devbox:" lists that machine; "" is the local one.
+func List(target string) error {
+	m, _, err := cliTarget(target)
+	if err != nil {
+		return err
+	}
+	sessions, err := listSessionsMode(m, isRemote(m))
 	if err != nil {
 		return err
 	}
@@ -25,10 +29,12 @@ func List() error {
 }
 
 // listSessions asks the server for its live sessions.
-func listSessions() ([]proto.SessionInfo, error) {
-	conn, err := net.Dial("unix", proto.SockPath())
+func listSessions(m machine) ([]proto.SessionInfo, error) { return listSessionsMode(m, false) }
+
+func listSessionsMode(m machine, interactive bool) ([]proto.SessionInfo, error) {
+	conn, err := dialMode(m, interactive)
 	if err != nil {
-		return nil, fmt.Errorf("connect to gtmux server (is it running?): %w", err)
+		return nil, err
 	}
 	defer conn.Close()
 	if err := gob.NewEncoder(conn).Encode(&proto.ClientMsg{List: &proto.ListRequest{}}); err != nil {

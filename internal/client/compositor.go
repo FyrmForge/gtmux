@@ -7,6 +7,7 @@
 package client
 
 import (
+	"cmp"
 	"fmt"
 	"log"
 	"maps"
@@ -42,6 +43,9 @@ type compositor struct {
 	panes            map[int]map[int]emu.Line // paneID -> local row -> line
 	meta             map[int]paneMeta
 	status           *proto.StatusInfo
+	netMsg           string // "reconnecting devbox 12s" / "lagging devbox"; "" when the link is fine
+	notice           string // "connecting devbox" / why a switch failed; shown over netMsg
+	machine          string // machineKey of the connection this compositor shows
 	cfg              config.ClientConfig
 	phyCols, phyRows int
 	// copy/prompt/picker are this client's local input modes — non-nil while
@@ -163,16 +167,9 @@ type compositor struct {
 	prevCommand    map[int]string
 	progSeeded     bool
 	pendingProgram []programChange
-	// Agent awareness (gtmux.agents{}): agentDefs comes from the binds VM at
-	// rebuildWidgets; agentState is the derived per-pane state ("busy"/"done"/
-	// "idle", absent = not an agent pane); agentBell tracks per-window bell flags
-	// for its own edge detection (detectAlerts consumes alertPrev first).
-	agentDefs    []config.AgentDef
-	userCmds     []paletteCmd // gtmux.command{} entries for the palette (built-in collisions dropped)
-	agentState   map[int]string
-	agentBell    map[string]bool
-	agentSeeded  bool
-	pendingAgent []agentChange
+	// Agent awareness (gtmux.agents{}) of the attached machine; see agentTracker.
+	agentTracker
+	userCmds []paletteCmd // gtmux.command{} entries for the palette (built-in collisions dropped)
 	// borderRunes maps a window-space border cell (row,col) to its box-drawing
 	// glyph for pane_borders="joined": junctions (┼├┤┬┴) computed from the divider
 	// segments, so crossings connect instead of overwriting. Rebuilt on layout/
@@ -1257,13 +1254,27 @@ type agentChange struct {
 	command, state string
 }
 
+// agentTracker is the agent classifier for one machine's panes. Pane ids repeat
+// across machines, so every machine gets its own. agentDefs comes from the
+// binds VM at rebuildWidgets; agentState is the derived per-pane state
+// ("busy"/"done"/"idle", absent = not an agent pane); agentBell tracks
+// per-window bell flags for its own edge detection (detectAlerts consumes
+// alertPrev first).
+type agentTracker struct {
+	agentDefs    []config.AgentDef
+	agentState   map[int]string
+	agentBell    map[string]bool
+	agentSeeded  bool
+	pendingAgent []agentChange
+}
+
 // detectAgentStates derives a state for every pane whose foreground command
 // matches a gtmux.agents{} definition: "busy" while the title carries the
 // def's busy marker, "done" when the window's bell rings (the agent finished a
 // turn / wants input), "idle" otherwise. Focusing a done pane acknowledges it
 // back to idle. Changes queue for gtmux.on("agent-state"); the first snapshot
 // only primes (agentSeeded), like alerts.
-func (c *compositor) detectAgentStates(snap *proto.StateSnapshot) {
+func (c *agentTracker) detectAgentStates(snap *proto.StateSnapshot) {
 	if len(c.agentDefs) == 0 {
 		return
 	}
@@ -1359,7 +1370,7 @@ func (c *compositor) drainDrawOps() []config.BindOp {
 	return out
 }
 
-func (c *compositor) drainAgentChanges() []agentChange {
+func (c *agentTracker) drainAgentChanges() []agentChange {
 	if len(c.pendingAgent) == 0 {
 		return nil
 	}
@@ -1392,6 +1403,18 @@ func (c *compositor) drainAlerts() []config.AlertEvent {
 	out := c.pendingAlerts
 	c.pendingAlerts = nil
 	return out
+}
+
+// retick repaints the widgets from the status already held, as an empty status
+// tick from the server would: for state the widgets read that did not come
+// over this connection (the background feed). Nil before the first status.
+func (c *compositor) retick() []byte {
+	if c.status == nil {
+		return nil
+	}
+	st := *c.status
+	st.Snapshot = nil // already taken: the detectors must not see it twice
+	return c.apply(&proto.ServerMsg{Status: &st})
 }
 
 func (c *compositor) apply(msg *proto.ServerMsg) []byte {
@@ -1760,6 +1783,11 @@ func (c *compositor) restoreCursor() []byte {
 // buildRow composites one physical row: the status bar, or borders + pane
 // content + the display-panes number overlay for a window row.
 func (c *compositor) buildRow(row int) emu.Line {
+	// Connection notice (reconnecting / lagging) owns the bottom row, whatever
+	// the status bar is configured to show.
+	if msg := cmp.Or(c.notice, c.netMsg); msg != "" && row == c.totalRows()-1 {
+		return renderPromptLine(c.cols(), "net", msg, c.cfg)
+	}
 	// status off: no reserved row, but the command prompt / copy-mode help still
 	// needs somewhere to show — overlay it on the bottom physical row (like tmux).
 	if c.statusLines() == 0 && c.layout != nil && row == c.totalRows()-1 {

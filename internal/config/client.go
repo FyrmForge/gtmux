@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,6 +125,39 @@ type ClientConfig struct {
 	// pane content (gtmux.widget in client config). First slice: static text at
 	// fixed coords; sources/anchors come later (see TODO Widget system).
 	Widgets []WidgetSpec
+
+	// Hosts are the machines from gtmux.hosts{}, in declaration order.
+	Hosts []Host
+	// NewSessionHost is where new sessions open: "local", "current" or a Hosts name.
+	NewSessionHost string
+}
+
+// Host is one remote machine from gtmux.hosts{}. The zero value is the local
+// machine. Self marks an entry that names the machine the client runs on: it
+// is reached over the local socket, never ssh.
+type Host struct {
+	Name         string
+	Host         string
+	User         string
+	Port         int
+	Key          string
+	ForwardAgent bool
+	Hostname     string
+	Self         bool
+}
+
+// osHostname is swapped in tests so they do not depend on this machine's name.
+var osHostname = os.Hostname
+
+// shortHostname is the machine's hostname up to the first dot.
+func shortHostname() string {
+	h, _ := osHostname()
+	return firstLabel(h)
+}
+
+func firstLabel(s string) string {
+	l, _, _ := strings.Cut(s, ".")
+	return l
 }
 
 // WidgetSpec is one config-defined widget. Text is a status-style format string
@@ -255,6 +290,8 @@ func DefaultClientConfig() ClientConfig {
 		WindowStatusCurrentFormat: "#{window_index}:#{window_name}#{window_flags}",
 
 		PaneBorders: "simple", // tmux-faithful default: straight dividers
+
+		NewSessionHost: "local",
 	}
 }
 
@@ -494,6 +531,8 @@ func applyOption(cfg *ClientConfig, binds *ClientBinds, name, value string) bool
 		setColor(&cfg.CopySelectionFG)
 	case "copy_selection_bg":
 		setColor(&cfg.CopySelectionBG)
+	case "new_session_host":
+		cfg.NewSessionHost = value // checked against Hosts once the whole file has loaded
 	default:
 		return false
 	}
@@ -714,7 +753,44 @@ type WidgetHooks struct {
 	// Workspace runs a one-shot workspace request against the daemon
 	// (gtmux.workspace.projects/refresh). Installed by the client; nil = none.
 	Workspace func(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error)
+	// Hosts is the background feed's state per machine, in display order
+	// (gtmux.hosts() with no argument). Must not wait on the network.
+	Hosts func() []HostView
 }
+
+// HostView is one machine as gtmux.hosts() shows it.
+type HostView struct {
+	Name     string // "local" for this machine
+	Hostname string // short hostname of this machine for local, the configured one otherwise
+	Status   string // connecting, online, offline, login_needed, not_installed, version_mismatch
+	Reason   string
+	Attached bool
+	Local    bool
+	Options  map[string]string // server-global @options
+	Sessions []SessionView
+}
+
+// SessionView is one session on a HostView.
+type SessionView struct {
+	Name     string
+	Target   string // machine:session, what switch-client -t takes
+	Windows  int
+	Attached bool
+	Agents   []AgentView
+}
+
+// AgentView is one agent pane of a SessionView.
+type AgentView struct {
+	ID      int
+	Command string
+	Title   string
+	State   string
+	Window  int
+	Number  int
+}
+
+// Hostname is the short hostname of this machine, what gtmux.hostname holds.
+func Hostname() string { return shortHostname() }
 
 // Close shuts the Lua VM down. Under vmMu, so it waits for a call in flight,
 // and every entry point checks closed after locking: the input goroutine can
@@ -2291,6 +2367,29 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 		})
 		return 0
 	}))
+	// hosts{...}: the ssh machines the client can reach, in sidebar order. A bad
+	// entry is logged and skipped so it cannot break the rest of the config.
+	L.SetField(tbl, "hostname", lua.LString(shortHostname()))
+	L.SetField(tbl, "hosts", L.NewFunction(func(l *lua.LState) int {
+		if l.GetTop() == 0 { // hosts() reads the feed state; hosts{...} declares
+			l.Push(hostsTable(l, binds.Hooks.Hosts))
+			return 1
+		}
+		l.CheckTable(1).ForEach(func(_, v lua.LValue) {
+			t, ok := v.(*lua.LTable)
+			if !ok {
+				log.Printf("gtmux: hosts: entry is not a table, skipped")
+				return
+			}
+			h, err := parseHost(t, cfg.Hosts)
+			if err != nil {
+				log.Printf("gtmux: hosts: %v, skipped", err)
+				return
+			}
+			cfg.Hosts = append(cfg.Hosts, h)
+		})
+		return 0
+	}))
 	// bind_root is tmux's bind -n: no prefix, the bare key fires it.
 	L.SetField(tbl, "bind_root", L.NewFunction(func(l *lua.LState) int {
 		if b, ok := parseKeyName(l.CheckString(1)); ok {
@@ -2412,10 +2511,134 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 	for _, o := range overrides {
 		applyOption(&cfg, binds, o[0], o[1])
 	}
+	if n := cfg.NewSessionHost; n != "local" && n != "current" {
+		i := slices.IndexFunc(cfg.Hosts, func(h Host) bool { return h.Name == n })
+		switch {
+		case i < 0:
+			log.Printf("gtmux: %s: new_session_host %q is not a configured host, using local", path, n)
+			cfg.NewSessionHost = "local"
+		case cfg.Hosts[i].Self:
+			cfg.NewSessionHost = "local"
+		}
+	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
 		log.Printf("gtmux: %s: unknown client option(s) %s — ignored (server options like main-pane-width belong in server.lua)",
 			path, strings.Join(unknown, ", "))
 	}
 	return cfg, binds
+}
+
+// parseHost validates one gtmux.hosts{} entry against the ones already accepted.
+func parseHost(t *lua.LTable, have []Host) (Host, error) {
+	str := func(key string) (string, error) {
+		switch v := t.RawGetString(key).(type) {
+		case lua.LString:
+			return string(v), nil
+		case *lua.LNilType:
+			return "", nil
+		}
+		return "", fmt.Errorf("%s must be a string", key)
+	}
+	var h Host
+	var err error
+	for key, dst := range map[string]*string{
+		"name":     &h.Name,
+		"host":     &h.Host,
+		"user":     &h.User,
+		"key":      &h.Key,
+		"hostname": &h.Hostname,
+	} {
+		if *dst, err = str(key); err != nil {
+			return Host{}, err
+		}
+	}
+	switch {
+	case h.Name == "":
+		return Host{}, fmt.Errorf("entry has no name")
+	case strings.EqualFold(h.Name, "local"):
+		return Host{}, fmt.Errorf("%q: name local is reserved", h.Name)
+	case strings.Contains(h.Name, ":"):
+		return Host{}, fmt.Errorf("%q: name must not contain ':'", h.Name)
+	case slices.ContainsFunc(have, func(o Host) bool { return o.Name == h.Name }):
+		return Host{}, fmt.Errorf("%q: duplicate name", h.Name)
+	}
+	if h.Host == "" {
+		h.Host = h.Name
+	}
+	if strings.HasPrefix(h.Host, "-") || strings.HasPrefix(h.User, "-") {
+		return Host{}, fmt.Errorf("%q: host and user must not start with '-'", h.Name)
+	}
+	switch v := t.RawGetString("port").(type) {
+	case *lua.LNilType:
+	case lua.LNumber:
+		if v != lua.LNumber(int(v)) || v < 1 || v > 65535 {
+			return Host{}, fmt.Errorf("%q: bad port %v", h.Name, v)
+		}
+		h.Port = int(v)
+	default:
+		return Host{}, fmt.Errorf("%q: port must be a number", h.Name)
+	}
+	if rest, ok := strings.CutPrefix(h.Key, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			h.Key = filepath.Join(home, rest)
+		}
+	}
+	if v, ok := t.RawGetString("forward_agent").(lua.LBool); ok {
+		h.ForwardAgent = bool(v)
+	}
+	me := shortHostname()
+	for _, c := range []string{h.Hostname, h.Name, h.Host} {
+		if c != "" && strings.EqualFold(firstLabel(c), me) {
+			h.Self = true
+		}
+	}
+	return h, nil
+}
+
+// hostsTable builds the Lua list for gtmux.hosts(). An empty list when the
+// client has no hosts configured (or no hook yet).
+func hostsTable(l *lua.LState, hosts func() []HostView) *lua.LTable {
+	arr := l.NewTable()
+	if hosts == nil {
+		return arr
+	}
+	for _, h := range hosts() {
+		t := l.NewTable()
+		t.RawSetString("name", lua.LString(h.Name))
+		t.RawSetString("hostname", lua.LString(h.Hostname))
+		t.RawSetString("status", lua.LString(h.Status))
+		t.RawSetString("reason", lua.LString(h.Reason))
+		t.RawSetString("attached", lua.LBool(h.Attached))
+		t.RawSetString("local", lua.LBool(h.Local))
+		opts := l.NewTable()
+		for k, v := range h.Options {
+			opts.RawSetString(k, lua.LString(v))
+		}
+		t.RawSetString("options", opts)
+		sessions := l.NewTable()
+		for _, s := range h.Sessions {
+			st := l.NewTable()
+			st.RawSetString("name", lua.LString(s.Name))
+			st.RawSetString("target", lua.LString(s.Target))
+			st.RawSetString("windows", lua.LNumber(s.Windows))
+			st.RawSetString("attached", lua.LBool(s.Attached))
+			agents := l.NewTable()
+			for _, a := range s.Agents {
+				at := l.NewTable()
+				at.RawSetString("id", lua.LNumber(a.ID))
+				at.RawSetString("command", lua.LString(a.Command))
+				at.RawSetString("title", lua.LString(a.Title))
+				at.RawSetString("state", lua.LString(a.State))
+				at.RawSetString("window", lua.LNumber(a.Window))
+				at.RawSetString("number", lua.LNumber(a.Number))
+				agents.Append(at)
+			}
+			st.RawSetString("agents", agents)
+			sessions.Append(st)
+		}
+		t.RawSetString("sessions", sessions)
+		arr.Append(t)
+	}
+	return arr
 }
