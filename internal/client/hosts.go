@@ -324,6 +324,32 @@ func (f *feed) previewReply(p *proto.Preview) {
 	}
 }
 
+// others is the sessions of every online machine but cur, in display order, for
+// a session picker. A machine that is not online has none to list. This
+// computer is named by its hostname, as the sidebar does.
+func (fs *feeds) others(hosts []machine, cur machine) []farMachine {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	var out []farMachine
+	for _, m := range watchList(hosts, cur) {
+		f := fs.byKey[keyOf(m)]
+		if sameMachine(m, cur) || f == nil || f.st.status != statusOnline || f.st.snap == nil {
+			continue
+		}
+		fm := farMachine{m: m, label: machineName(m)}
+		if !isRemote(m) {
+			fm.label = config.Hostname()
+		}
+		for _, s := range f.st.snap.Sessions {
+			fm.sessions = append(fm.sessions, s.Name)
+		}
+		if len(fm.sessions) > 0 {
+			out = append(out, fm)
+		}
+	}
+	return out
+}
+
 // view is gtmux.hosts(): a copy of every watched machine in display order.
 // cur is the attached machine.
 func (fs *feeds) view(hosts []machine, cur machine) []config.HostView {

@@ -72,6 +72,9 @@ unlisted first part is taken as an ssh host.
 - `switch-client -t machine:session[:%pane]` crosses machines. `switch-client
   -l` goes back across them. If the other machine cannot be reached you stay
   where you are and a notice says why.
+- `prefix+s` also lists the other machines' sessions after this one's, as
+  `machine:session` (this computer by its hostname), with their screens in the
+  preview. Only machines that are online are listed.
 - When the link drops the last frame stays and the bottom row shows
   `reconnecting devbox 12s`, retried every 1s growing to 10s, until it works or
   you detach. `lagging devbox` means the link answers slowly; 10s of silence

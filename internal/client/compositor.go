@@ -137,6 +137,11 @@ type compositor struct {
 	// cursor moved on (or after the dock lost focus) can't paint stale content.
 	previewTarget string
 	preview       []emu.Line
+	// others lists the online machines other than the attached one, for a
+	// session picker; askPreview asks one's feed for a screen. Both nil without
+	// hosts (and in tests).
+	others     func() []farMachine
+	askPreview func(m machine, local, full string) bool
 	// prose toggles prose highlighting in agent panes (gtmux.prose_highlight):
 	// buildRow recolors default-styled text by word category — a dyslexia aid.
 	prose bool
@@ -862,8 +867,10 @@ func (c *compositor) wantPreview(target string) {
 // setPreview installs a snapshot the server sent back, ignoring one for a
 // target we've since moved off. Empty Lines (the target is gone) clears.
 func (c *compositor) setPreview(target string, lines []emu.Line) bool {
+	// A session picker's row and the dock's browse can share a target: both take it.
+	hit := c.picker.setFar(target, lines)
 	if target != c.previewTarget {
-		return false
+		return hit
 	}
 	if len(lines) == 0 {
 		c.preview = nil
@@ -1614,6 +1621,10 @@ func (c *compositor) apply(msg *proto.ServerMsg) []byte {
 
 	if msg.OpenPicker != nil {
 		c.picker = newPicker(msg.OpenPicker)
+		if c.others != nil {
+			c.picker.merge(c.others())
+		}
+		c.askFar()
 		c.markAll(dirty)
 	}
 
@@ -3507,6 +3518,26 @@ func (c *compositor) promptFeed(data []byte) ([]byte, promptResult) {
 	return c.redraw(), res
 }
 
+// askFar asks for the screen of the highlighted row when it is on another
+// machine and not fetched yet. The reply comes through setPreview.
+func (c *compositor) askFar() {
+	p := c.picker
+	if p == nil || c.askPreview == nil || len(p.far) == 0 {
+		return
+	}
+	v := p.view()
+	if p.sel < 0 || p.sel >= len(v) {
+		return
+	}
+	r := p.far[v[p.sel]]
+	if r == nil || r.got || r == p.asking {
+		return
+	}
+	if c.askPreview(r.m, r.local, p.targets[v[p.sel]]) {
+		r.asked, p.asking = true, r
+	}
+}
+
 // pickerFeed drives a selection list from a chunk of local input, returning
 // redraw bytes + the result. Clears the picker when it closes.
 func (c *compositor) pickerFeed(data []byte) ([]byte, pickerResult) {
@@ -3517,6 +3548,7 @@ func (c *compositor) pickerFeed(data []byte) ([]byte, pickerResult) {
 	if res.done {
 		c.picker = nil
 	}
+	c.askFar()
 	return c.redraw(), res
 }
 

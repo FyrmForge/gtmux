@@ -320,10 +320,67 @@ type picker struct {
 	previews   [][]emu.Line // per-item static styled preview (selected item's pane), or nil
 	descs      []string     // per-item dim description column (command palette), or nil
 	palette    *palette     // command-palette mode (prefix+:), or nil — see palette.go
+	// far holds the rows merged in from other machines, by item index, that can
+	// show a preview (only when the server sent previews, so previews is padded
+	// to match items). asking is the one a request is out for.
+	far    map[int]*farRow
+	asking *farRow
+}
+
+// farRow is a session on another machine listed in a session picker.
+type farRow struct {
+	m          machine
+	local      string // the session name as that machine's server knows it
+	asked, got bool
+}
+
+// farMachine is an online machine other than the attached one, with its sessions.
+type farMachine struct {
+	m        machine
+	label    string
+	sessions []string
 }
 
 func newPicker(m *proto.OpenPicker) *picker {
 	return &picker{title: m.Title, verb: m.Verb, items: m.Items, targets: m.Targets, filterable: m.Filter, previews: m.Previews, sel: m.Sel}
+}
+
+// merge lists the sessions of other machines after the attached machine's rows.
+// A row is labelled machine:session and its target is the machine:session form
+// switch-client routes, so Enter crosses machines like switch-client -t does.
+func (p *picker) merge(far []farMachine) {
+	if p.verb != "switch-session" {
+		return
+	}
+	padded := len(p.previews) > 0
+	for _, fm := range far {
+		for _, s := range fm.sessions {
+			p.items = append(p.items, fm.label+":"+s)
+			p.targets = append(p.targets, qualify(fm.m, s))
+			if padded {
+				p.previews = append(p.previews, nil)
+				if p.far == nil {
+					p.far = map[int]*farRow{}
+				}
+				p.far[len(p.items)-1] = &farRow{m: fm.m, local: s}
+			}
+		}
+	}
+}
+
+// setFar stores the screen that came back for target, only if this popup asked
+// for it. False when it is not ours: no popup, or another one's row.
+func (p *picker) setFar(target string, lines []emu.Line) bool {
+	if p == nil {
+		return false
+	}
+	for i, r := range p.far {
+		if r.asked && p.targets[i] == target {
+			p.previews[i], r.got = lines, true
+			return true
+		}
+	}
+	return false
 }
 
 // view returns the original indices of the items matching the current filter

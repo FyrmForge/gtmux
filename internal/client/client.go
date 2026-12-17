@@ -1709,6 +1709,8 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 		comp.machine = machineKey(m)
 		comp.cfg = cliCfg
 		comp.prose = prose
+		comp.others = func() []farMachine { return fd.others(liveCfg.Load().Hosts, *curMachine.Load()) }
+		comp.askPreview = fd.preview
 		comp.setPhysical(cols, rows)
 		comp.rebuildWidgets(curBinds()) // the widgets' fns live in this VM
 		var rc, rr int

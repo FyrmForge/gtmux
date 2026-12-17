@@ -374,7 +374,8 @@ local function simple_picker(title, rows_fn, label_fn, select_fn)
 end
 
 -- prefix+s: the fuzzy session finder (gtmux.find_session: type to filter,
--- live pane preview, Enter switches). Set session_switcher = "dock" to drive the
+-- live pane preview, Enter switches; with gtmux.hosts{} it lists the other
+-- machines' sessions too, as machine:session). Set session_switcher = "dock" to drive the
 -- sidebar dock instead — same list you already have on screen, with a cursor and
 -- a preview of the row you're on. The dock can be hidden (min_cols /
 -- toggle_dock), so fall back to the finder rather than let the key go dead.

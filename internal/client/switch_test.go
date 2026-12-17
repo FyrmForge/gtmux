@@ -341,16 +341,24 @@ func TestWorkspaceHookNeverWaitsOnRemote(t *testing.T) {
 	t.Setenv("GTMUX_SSH", ssh)
 	t.Setenv("GTMUX_SOCK", filepath.Join(dir, "s"))
 	c := bgcache.New(time.Hour)
+	done := make(chan struct{}, 2) // both lookups outlive the calls: wait, so they can't run into the next test
 	start := time.Now()
-	rep, err := workspaceHook(c, devbox, true, &proto.WorkspaceRequest{Op: "list"}, nil, func(error) {})
+	rep, err := workspaceHook(c, devbox, true, &proto.WorkspaceRequest{Op: "list"}, func() { done <- struct{}{} }, func(error) {})
 	if err != nil || !strings.Contains(rep.Status, "loading") {
 		t.Fatalf("first list: %+v, %v", rep, err)
 	}
-	if _, err := workspaceHook(c, devbox, true, &proto.WorkspaceRequest{Op: "refresh"}, nil, func(error) {}); err != nil {
+	if _, err := workspaceHook(c, devbox, true, &proto.WorkspaceRequest{Op: "refresh"}, nil, func(error) { done <- struct{}{} }); err != nil {
 		t.Fatal(err)
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("hook waited %v on ssh", d)
+	}
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("a background lookup never finished")
+		}
 	}
 }
 
