@@ -103,8 +103,12 @@ func walkTo(t *testing.T, c *harness.Client, want string) {
 	}
 	time.Sleep(200 * time.Millisecond)
 	for i := 0; i < 30; i++ {
-		for _, ln := range strings.Split(dock(c), "\n") {
-			if strings.HasPrefix(ln, "│ >") && strings.Contains(ln, want) {
+		s := c.Screen()
+		for row := 0; row < 24; row++ {
+			col := s.Col(row, '>')
+			line := []rune(s.Row(row).String())
+			if (col == 1 || col == 2) && s.Cell(row, col).FG == emu.Green &&
+				strings.Contains(string(line[:min(25, len(line))]), want) {
 				return
 			}
 		}
@@ -194,6 +198,7 @@ func TestSidebarHeaderOfflineRetriesAndSaysWhy(t *testing.T) {
 func TestSidebarHeaderNotInstalledGoesBack(t *testing.T) {
 	p := sidebarPair(t, false, false)
 	c := p.local
+	c.Resize(80, 30) // Leave room for the final host’s status below four expanded hosts.
 	waitDock(c, "noinst", "not installed")
 	openDock(c)
 	walkTo(t, c, "noinst")

@@ -53,10 +53,11 @@ func TestFindSessionDetachRestoresCursor(t *testing.T) {
 // TestFindSessionOverDock: the finder spans the whole terminal, painting over a
 // left dock instead of being pushed right into the content area beside it.
 func TestFindSessionOverDock(t *testing.T) {
-	c := harness.StartWithConfig(t, `require("gtmux.sidebar"){ size = 25, min_cols = 0 }
+	c := harness.StartWithConfig(t, `gtmux.hostname = "laptop"
+require("gtmux.sidebar"){ size = 25, min_cols = 0 }
 gtmux.bind("f", gtmux.find_session)`, "")
 	c.Resize(140, 30)
-	c.WaitForText("SESSIONS")
+	c.WaitForText("laptop")
 	c.Prefix("f")
 	c.WaitForText("❯")
 	c.WaitFor(func(s *harness.Screen) bool {
@@ -72,18 +73,19 @@ gtmux.bind("f", gtmux.find_session)`, "")
 // TestFindSessionTransparentBeside: the cells beside the narrower input box
 // show what's behind (here the sidebar dock's header), not blanked cells.
 func TestFindSessionTransparentBeside(t *testing.T) {
-	c := harness.StartWithConfig(t, `require("gtmux.sidebar"){ size = 25, min_cols = 0 }
+	c := harness.StartWithConfig(t, `gtmux.hostname = "laptop"
+require("gtmux.sidebar"){ size = 25, min_cols = 0 }
 gtmux.bind("f", gtmux.find_session)`, "")
 	c.Resize(140, 30)
-	c.WaitForText("SESSIONS")
+	c.WaitForText("laptop")
 	c.Prefix("f")
 	c.WaitForText("❯")
 	c.WaitFor(func(s *harness.Screen) bool {
-		// The input box's top border shares its row with the dock's SESSIONS
+		// The input box's top border shares its row with the dock's hostname
 		// header, which sits inside the panel's margin left of the box.
 		for r := 0; r < 30; r++ {
 			if row := s.Row(r).String(); strings.Contains(row, "find session") {
-				return strings.Contains(row, "SESSIONS")
+				return strings.Contains(row, "laptop")
 			}
 		}
 		return false

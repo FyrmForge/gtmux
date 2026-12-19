@@ -690,9 +690,10 @@ func TestNewSessionHostWorkspace(t *testing.T) {
 	p, _ := workspaceRig(t)
 	c := p.local
 	useDevbox(c)
-	// The picker lists the projects of the machine the session would open on:
-	// the local daemon has no workspaces at all.
+	// An explicit picker choice is independent of the default for commands.
 	c.Prefix("P")
+	c.WaitForText("C-g host")
+	c.Ctrl('g')
 	c.WaitForUntil(15*time.Second, func(s *harness.Screen) bool { return strings.Contains(s.String(), "beta") })
 	c.Key(0x1b)
 	c.WaitForUntil(5*time.Second, func(s *harness.Screen) bool { return !strings.Contains(s.String(), "beta") })

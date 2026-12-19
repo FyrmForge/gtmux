@@ -90,20 +90,68 @@ unlisted first part is taken as an ssh host.
 - `switch-client -t machine:session[:%pane]` crosses machines. `switch-client
   -l` goes back across them. If the other machine cannot be reached you stay
   where you are and a notice says why.
-- `prefix+s` also lists the other machines' sessions after this one's, as
-  `machine:session` (this computer by its hostname), with their screens in the
-  preview. Only machines that are online are listed.
+- With hosts configured, `prefix+s` shows `machine:session` for every session,
+  using this computer’s hostname for local sessions. The local machine stays
+  first, followed by remotes in config order. A green dot marks the attached
+  session without changing the order. Type a machine name to
+  filter by host. Other machines’ sessions update while the finder is open.
+  The selection follows the same session as rows move.
+- In `prefix+s`, press Ctrl+G or Tab to cycle through all hosts, this
+  computer, and each configured remote. Shift+Tab goes back. Press Ctrl+O
+  to create a session. Check the destination in the title, change it with
+  Ctrl+G if needed, type the name and press Enter to create and attach.
+  From the all-hosts view, creation starts on this computer. You can also
+  type `devbox:api` before pressing Ctrl+O to prefill both fields.
+- In `prefix+P`, Ctrl+G changes the machine and Tab cycles that machine’s
+  workspaces. Enter opens a project and Ctrl+O starts the creation wizard
+  on the displayed machine. The picker starts on this computer even while
+  you are attached elsewhere. The standalone `gtmux ws` picker outside
+  a session has the same controls.
 - When the link drops the last frame stays and the bottom row shows
   `reconnecting devbox 12s`, retried every 1s growing to 10s, until it works or
   you detach. `lagging devbox` means the link answers slowly; 10s of silence
   counts as dropped. Input typed while disconnected is dropped, not queued.
 
+### Pasting images over SSH
+
+Press **Ctrl+V** in a remote Codex or OpenCode pane to attach a local
+clipboard image. Both the attaching client and the running remote daemon
+need image paste support. Local panes, older servers, unknown commands and
+text clipboards keep their usual Ctrl+V behaviour. Explicit key bindings
+take precedence.
+
+The client uses `wl-paste` on Wayland, `xclip` on X11, AppKit via
+`osascript` on macOS, or Windows PowerShell on WSL. Only the client needs
+a clipboard. The client checks the image header and accepts PNG or JPEG
+up to 10 MiB and 64 megapixels. Clipboard lookup times out after two
+seconds. Later keystrokes wait for the paste so Enter cannot overtake it.
+
+The image travels over the attached SSH connection. The server writes a
+private file in `/tmp` (mode 0600), pastes its path into the foreground job
+and leaves submission to you. The server removes the file after an hour
+or when the session ends. An abrupt daemon exit can leave a file behind.
+The remote host receives the image, so enable this only on hosts you trust.
+
+In `client.lua`, set `image_paste = false` on a host entry to disable transfers
+to that machine. Agent settings match the exact foreground command. Use
+`"path"` for a plain path, a template containing one `{path}` for a different
+syntax, or `"off"` to disable a default. Check your agent's handling of
+pasted paths before enabling it.
+
+```lua
+gtmux.hosts{ { name = "shared", image_paste = false } }
+gtmux.agents{
+  { match = "codex", image_paste = "off" },
+  { match = "myagent", image_paste = "@{path}" },
+}
+```
+
 ### Per-machine settings
 
 - `gtmux.hostname` is this machine's short hostname, for settings in a config
   shared between machines.
-- `gtmux.options.new_session_host` is where new sessions and the workspace
-  picker open: `"local"` (default), `"current"` (the machine you are looking at)
+- `gtmux.options.new_session_host` sets the destination for unqualified
+  new-session and workspace commands. Its values are `"local"` (default), `"current"` (the machine you are looking at)
   or a machine name. `gtmux new devbox:api` always wins. New windows and splits
   stay on the current session's machine.
 

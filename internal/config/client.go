@@ -136,14 +136,15 @@ type ClientConfig struct {
 // machine. Self marks an entry that names the machine the client runs on: it
 // is reached over the local socket, never ssh.
 type Host struct {
-	Name         string
-	Host         string
-	User         string
-	Port         int
-	Key          string
-	ForwardAgent bool
-	Hostname     string
-	Self         bool
+	Name              string
+	Host              string
+	User              string
+	Port              int
+	Key               string
+	ForwardAgent      bool
+	DisableImagePaste bool
+	Hostname          string
+	Self              bool
 }
 
 // osHostname is swapped in tests so they do not depend on this machine's name.
@@ -713,6 +714,7 @@ type AgentDef struct {
 	Match      string
 	Busy       []string
 	BusyScreen string
+	ImagePaste string // exact command only: "path", a {path} template, or "off"
 }
 
 // RunAgentState fires "agent-state" with a pane object carrying the agent's
@@ -752,7 +754,7 @@ type WidgetHooks struct {
 	DockVisible func(name string) bool
 	// Workspace runs a one-shot workspace request against the daemon
 	// (gtmux.workspace.projects/refresh). Installed by the client; nil = none.
-	Workspace func(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error)
+	Workspace func(host string, req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error)
 	// Hosts is the background feed's state per machine, in display order
 	// (gtmux.hosts() with no argument). Must not wait on the network.
 	Hosts func() []HostView
@@ -2056,7 +2058,7 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 			l.Push(lua.LString("workspaces unavailable"))
 			return nil, false
 		}
-		rep, err := binds.Hooks.Workspace(&proto.WorkspaceRequest{Op: op, Workspace: l.OptString(1, ""), Session: ctxSession()})
+		rep, err := binds.Hooks.Workspace(l.OptString(2, ""), &proto.WorkspaceRequest{Op: op, Workspace: l.OptString(1, ""), Session: ctxSession()})
 		if err != nil {
 			l.Push(lua.LNil)
 			l.Push(lua.LString(err.Error()))
@@ -2064,7 +2066,7 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 		}
 		return rep, true
 	}
-	// gtmux.workspace.projects([ws]) -> {workspace, workspaces, status, projects}
+	// gtmux.workspace.projects([ws, host]) -> {workspace, workspaces, status, projects}
 	// | nil, err. Rows come pre-sorted (home, open sessions, then A-Z).
 	// ponytail: one socket round-trip per call (local, sub-ms); cache here if a
 	// remote daemon ever makes it slow.
@@ -2101,20 +2103,28 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 		l.Push(t)
 		return 1
 	}))
-	// gtmux.workspace.refresh([ws]): kick a background full sweep.
+	// gtmux.workspace.refresh([ws, host]): kick a background full sweep.
 	L.SetField(wsTbl, "refresh", L.NewFunction(func(l *lua.LState) int {
 		if _, ok := wsQuery(l, "refresh"); !ok {
 			return 2
 		}
 		return 0
 	}))
-	// gtmux.workspace.open(ws, project): clone if needed, build the session,
+	// The optional last argument is a machine key consumed by the client.
+	// Leave the existing unqualified commands alone for custom bindings.
+	wsAction := func(action []string, host string) {
+		if host != "" {
+			action = append(action, host)
+		}
+		binds.ops = append(binds.ops, BindOp{Action: action})
+	}
+	// gtmux.workspace.open(ws, project[, host]): clone if needed, build the session,
 	// switch this client to it (server-side, async; errors show as a message).
 	L.SetField(wsTbl, "open", L.NewFunction(func(l *lua.LState) int {
-		binds.ops = append(binds.ops, BindOp{Action: []string{"workspace-open", l.OptString(1, ""), l.CheckString(2)}})
+		wsAction([]string{"workspace-open", l.OptString(1, ""), l.CheckString(2)}, l.OptString(3, ""))
 		return 0
 	}))
-	// gtmux.workspace.create(ws, name, template, github, private): scaffold a new
+	// gtmux.workspace.create(ws, name, template, github, private[, host]): scaffold a new
 	// project (WORKSPACE_PLAN.md `new`), build its session, switch to it.
 	L.SetField(wsTbl, "create", L.NewFunction(func(l *lua.LState) int {
 		flag := func(i int) string {
@@ -2123,11 +2133,11 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 			}
 			return "0"
 		}
-		binds.ops = append(binds.ops, BindOp{Action: []string{"workspace-new",
-			l.OptString(1, ""), l.CheckString(2), l.OptString(3, ""), flag(4), flag(5)}})
+		wsAction([]string{"workspace-new",
+			l.OptString(1, ""), l.CheckString(2), l.OptString(3, ""), flag(4), flag(5)}, l.OptString(6, ""))
 		return 0
 	}))
-	// gtmux.workspace.remove_temp(name) -> nil | err: delete a temp workspace's
+	// gtmux.workspace.remove_temp(name[, host]) -> nil | err: delete a temp workspace's
 	// folder (refused while its session is open). Synchronous: the picker
 	// shows the error in place, inside gtmux or on the blank screen.
 	L.SetField(wsTbl, "remove_temp", L.NewFunction(func(l *lua.LState) int {
@@ -2135,7 +2145,7 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 			l.Push(lua.LString("workspaces unavailable"))
 			return 1
 		}
-		if _, err := binds.Hooks.Workspace(&proto.WorkspaceRequest{Op: "temp-rm", Project: l.CheckString(1)}); err != nil {
+		if _, err := binds.Hooks.Workspace(l.OptString(2, ""), &proto.WorkspaceRequest{Op: "temp-rm", Project: l.CheckString(1)}); err != nil {
 			l.Push(lua.LString(err.Error()))
 			return 1
 		}
@@ -2346,6 +2356,7 @@ func LoadClientWith(path string, overrides [][2]string) (ClientConfig, *ClientBi
 			}
 			d := AgentDef{
 				Match:      lua.LVAsString(t.RawGetString("match")),
+				ImagePaste: lua.LVAsString(t.RawGetString("image_paste")),
 				BusyScreen: lua.LVAsString(t.RawGetString("busy_screen")),
 			}
 			// busy is one substring or a list of them (spinner frames).
@@ -2586,6 +2597,9 @@ func parseHost(t *lua.LTable, have []Host) (Host, error) {
 	}
 	if v, ok := t.RawGetString("forward_agent").(lua.LBool); ok {
 		h.ForwardAgent = bool(v)
+	}
+	if v, ok := t.RawGetString("image_paste").(lua.LBool); ok {
+		h.DisableImagePaste = !bool(v)
 	}
 	me := shortHostname()
 	for _, c := range []string{h.Hostname, h.Name, h.Host} {

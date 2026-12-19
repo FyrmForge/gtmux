@@ -375,7 +375,8 @@ end
 
 -- prefix+s: the fuzzy session finder (gtmux.find_session: type to filter,
 -- live pane preview, Enter switches; with gtmux.hosts{} it lists the other
--- machines' sessions too, as machine:session). Set session_switcher = "dock" to drive the
+-- machines' sessions too, as machine:session). C-g cycles hosts, C-o creates
+-- a session on the displayed host. Set session_switcher = "dock" to drive the
 -- sidebar dock instead — same list you already have on screen, with a cursor and
 -- a preview of the row you're on. The dock can be hidden (min_cols /
 -- toggle_dock), so fall back to the finder rather than let the key go dead.
@@ -526,6 +527,8 @@ gtmux.bind_root("C-\\", function() gtmux.select_pane_vim("last") end)
 -- whose frames differ), busy_screen a substring of the pane's bottom
 -- rows — for agents that show they are working on screen and never in the
 -- title. Neither set means the pane only ever reads idle/done.
+-- On SSH connections Ctrl+V can paste a local image into an exact command
+-- match. Use "path", a template like "@{path}", or "off" to disable it.
 gtmux.agents{
 	-- Claude Code cycles these four frames at the head of the title while it
 	-- works (2.1.228+; braille ⠋⠙⠹… before that). The static ✳ it shows the
@@ -536,8 +539,8 @@ gtmux.agents{
 	-- Codex animates a braille spinner in the title. These four are the UTF-8
 	-- lead-byte pairs of the whole braille block (U+2800-U+28FF), so the
 	-- substring test matches any frame without listing every glyph.
-	{ match = "codex", busy = { "\226\160", "\226\161", "\226\162", "\226\163" } },
-	{ match = "opencode", busy_screen = "esc interrupt" }, -- bottom hint line while working
+	{ match = "codex", image_paste = "path", busy = { "\226\160", "\226\161", "\226\162", "\226\163" } },
+	{ match = "opencode", image_paste = "path", busy_screen = "esc interrupt" }, -- bottom hint line while working
 	{ match = "aider" },
 	{ match = "gemini" },
 	{ match = "amp" },
@@ -583,7 +586,7 @@ end)
 -- Workspace picker (prefix+P; WORKSPACE_PLAN.md): the projects of a workspace,
 -- ⌂ home and open sessions (●) first, then everything A-Z; ↓ marks
 -- remote-only repos (Enter clones them). Type to filter (fuzzy: letters in
--- order), Enter opens/switches, Tab cycles workspaces, C-r refreshes from
+-- order), Enter opens/switches, C-g changes host, Tab cycles workspaces, C-r refreshes from
 -- GitHub now, C-o starts a new project (so does Enter on a filter that matches
 -- nothing), Esc closes. `gtmux workspace` shows this same picker on a blank
 -- screen outside gtmux. Rows re-query the daemon's cache each render, so a
@@ -684,7 +687,7 @@ local function ws_wiz_render(inner, d, wz)
 end
 
 -- ws_wiz_key returns "close" to close the modal, "back" to leave the wizard.
-local function ws_wiz_key(key, d, wz)
+local function ws_wiz_key(key, d, wz, host)
   local steps = ws_wiz_steps(d, wz)
   local step = steps[wz.step]
   wz.err = nil
@@ -721,18 +724,32 @@ local function ws_wiz_key(key, d, wz)
       wz.step = wz.step + 1
     end
   elseif step == "summary" and enter then
-    gtmux.workspace.create(d.workspace, wz.name, ws_wiz_template(d, wz), d.account and wz.gh, d.account and wz.gh and wz.private)
+    gtmux.workspace.create(d.workspace, wz.name, ws_wiz_template(d, wz), d.account and wz.gh, d.account and wz.gh and wz.private, host)
     return "close"
   end
 end
 
 function gtmux.workspace.picker(ws, opts)
   opts = opts or {}
+  -- Snapshot the machine keys in client order. A feed changing state
+  -- must never redirect a pending create or delete to another machine.
+  local hosts = gtmux.hosts()
+  local function select_host(st, i)
+    local h = hosts[i]
+    st.host_index, st.host = i, h.name
+    st.host_label = h["local"] and h.hostname or h.name
+    st.ws, st.err = nil, nil
+    st.sel, st.filter, st.input = 1, "", input_new()
+  end
   local function view(st)
-    local d, err = gtmux.workspace.projects(st.ws)
+    local d, err = gtmux.workspace.projects(st.ws, st.host)
+    if d and d.workspace == "" and #d.workspaces == 0 and d.status ~= "" then
+      return nil, {}, d.status
+    end
     local rows = {}
     if d then
-      st.ws = st.ws or d.workspace -- resolve "this session's workspace" once
+      -- Keep the query key stable until Tab changes workspace. Resolving
+      -- an implicit name here would drop keys during a second remote fetch.
       for _, p in ipairs(d.projects) do
         if st.filter == "" or ws_fuzzy(p.name, st.filter) then
           rows[#rows + 1] = p
@@ -748,6 +765,7 @@ function gtmux.workspace.picker(ws, opts)
     local st = ui:state()
     if st.sel == nil then
       st.sel, st.filter, st.input = 1, "", input_new()
+      if #hosts > 0 then select_host(st, 1) end
       if ws ~= nil and ws ~= "" then st.ws = ws end
       if opts.new then st.wiz = wizard(opts.name, true) end
     end
@@ -759,9 +777,14 @@ function gtmux.workspace.picker(ws, opts)
       local st = init(ui)
       local d, rows, err = view(st)
       ui:fill("bg=black")
+      local title = (st.wiz and "new project: " or "workspace: ") .. (d and d.workspace or "?")
+      if st.host then
+        local hint = not (st.wiz or st.naming or st.confirm) and "  C-g host" or ""
+        title = st.host_label .. " · " .. title .. hint
+      end
       local inner = ui:box(0, 0, ui.w, ui.h, {
         style = "fg=cyan",
-        title = (st.wiz and "new project: " or "workspace: ") .. (d and d.workspace or "?"),
+        title = title,
       })
       if not d then
         inner:text(1, 2, err or "no data", "fg=red")
@@ -821,13 +844,17 @@ function gtmux.workspace.picker(ws, opts)
     end,
     on_key = function(key, ui)
       local st = init(ui)
+      if key == "C-g" and #hosts > 0 and not (st.wiz or st.naming or st.confirm) then
+        select_host(st, st.host_index % #hosts + 1)
+        return
+      end
       local d, rows = view(st)
+      if not d then
+        if key == "Escape" or key == "C-c" then ui:close() end
+        return
+      end
       if st.wiz then
-        if not d then
-          if key == "Escape" or key == "C-c" then ui:close() end
-          return
-        end
-        local r = ws_wiz_key(key, d, st.wiz)
+        local r = ws_wiz_key(key, d, st.wiz, st.host)
         if r == "close" or (r == "back" and st.wiz.standalone) then
           ui:close()
         elseif r == "back" then
@@ -840,7 +867,7 @@ function gtmux.workspace.picker(ws, opts)
       st.err = nil
       if st.naming then
         if key == "Enter" or key == "C-m" then
-          gtmux.workspace.open("temp", st.naming.text)
+          gtmux.workspace.open("temp", st.naming.text, st.host)
           ui:close()
         elseif key == "Escape" or key == "C-c" then
           st.naming = nil
@@ -851,7 +878,7 @@ function gtmux.workspace.picker(ws, opts)
       end
       if st.confirm then
         if key == "y" then
-          st.err = gtmux.workspace.remove_temp(st.confirm)
+          st.err = gtmux.workspace.remove_temp(st.confirm, st.host)
         end
         st.confirm = nil
         return
@@ -863,7 +890,7 @@ function gtmux.workspace.picker(ws, opts)
       elseif key == "Enter" or key == "C-m" then
         local p = rows[st.sel]
         if not p and st.filter ~= "" and temp then
-          gtmux.workspace.open("temp", st.filter)
+          gtmux.workspace.open("temp", st.filter, st.host)
           ui:close()
           return
         end
@@ -872,7 +899,7 @@ function gtmux.workspace.picker(ws, opts)
           return
         end
         if not p and fixed then return end
-        if p and d then gtmux.workspace.open(d.workspace, p.name) end
+        if p and d then gtmux.workspace.open(d.workspace, p.name, st.host) end
         ui:close()
       elseif key == "C-o" and temp then
         st.naming = input_new()
@@ -895,7 +922,7 @@ function gtmux.workspace.picker(ws, opts)
           st.sel, st.filter, st.input = 1, "", input_new()
         end
       elseif key == "C-r" then
-        gtmux.workspace.refresh(d and d.workspace or st.ws)
+        gtmux.workspace.refresh(d and d.workspace or st.ws, st.host)
       elseif input_key(st.input, key) then
         st.filter, st.sel = st.input.text, 1
       end

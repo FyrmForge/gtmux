@@ -132,8 +132,7 @@ func TestSidebarActiveRulesLit(t *testing.T) {
 }
 
 // The sidebar is ONE list: every session, its agent panes nested beneath, a
-// blank line between groups. The cursor ">" only appears once the dock is
-// focused, and it lands on items — never on a spacer.
+// blank line between groups. The cursor lands on items, never on a spacer.
 func TestSidebarUnifiedList(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "client.lua")
 	if err := os.WriteFile(path, []byte(`require("gtmux.sidebar"){ size = 24, title = false, spinner = false }`), 0o644); err != nil {
@@ -161,7 +160,7 @@ func TestSidebarUnifiedList(t *testing.T) {
 		AgentState: func(int) string { return "idle" },
 	}
 
-	// The cursor is drawn even unfocused (dimmed), so its position survives a blur.
+	// The cursor is drawn even unfocused, so its position survives a blur.
 	cv, _, state, _ := binds.RunComponent(w.Component, nil, 24, 14, emu.White, emu.Black, 0)
 	got := canvasText(cv)
 	if !strings.Contains(strings.Join(got, "\n"), ">") {
@@ -346,9 +345,9 @@ func TestSidebarSortRecent(t *testing.T) {
 		var cv *Canvas
 		cv, _, state, _ = binds.RunComponent(w.Component, state, 24, 20, emu.White, emu.Black, 0)
 		var names []string
-		for _, l := range canvasText(cv) {
+		for _, l := range canvasText(cv)[2:] {
 			for _, n := range []string{"one", "two", "three", "four"} {
-				if strings.Contains(l, " "+n) && !strings.Contains(l, "SESSIONS") {
+				if strings.Contains(l, " "+n) {
 					names = append(names, n)
 				}
 			}
@@ -386,7 +385,8 @@ type hostRig struct {
 func newHostRig(t *testing.T, luaOpts string) *hostRig {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "client.lua")
-	src := `require("gtmux.sidebar"){ size = 25, title = false, spinner = false, ` + luaOpts + ` }`
+	src := `gtmux.hostname = "laptop"
+require("gtmux.sidebar"){ size = 25, title = false, spinner = false, ` + luaOpts + ` }`
 	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -425,11 +425,15 @@ func hostSession(machine, name string, panes ...int) SessionView {
 
 // draw paints once and returns the rows; the ops it emitted are kept in r.ops.
 func (r *hostRig) draw() []string {
+	return canvasText(r.drawCanvas())
+}
+
+func (r *hostRig) drawCanvas() *Canvas {
 	r.t.Helper()
 	cv, _, st, ops := r.binds.RunComponent(r.w.Component, r.state, r.wcols, r.h, emu.White, emu.Black, 0)
 	r.state = st
 	r.ops = append(r.ops, ops...)
-	return canvasText(cv)
+	return cv
 }
 
 func (r *hostRig) focus() {
@@ -473,15 +477,18 @@ func switchTo(ops []BindOp) string {
 	return ""
 }
 
-// rowName is the text of a drawn row without the border or a header's rule.
+// rowName is the text of a drawn row without the border or cursor.
 func rowName(l string) string {
-	return strings.TrimSpace(strings.TrimRight(strings.Trim(l, "│> "), "─ "))
+	return strings.Trim(l, "│> ")
 }
 
-func cursorLine(rows []string) string {
-	for _, l := range rows {
-		if strings.Contains(l, "│ >") {
-			return rowName(strings.TrimPrefix(l, "│ >"))
+func (r *hostRig) cursorLine() string {
+	cv := r.drawCanvas()
+	for y, line := range canvasText(cv) {
+		for x := 1; x <= 2; x++ {
+			if g, _ := cv.At(x, y); g.Char == '>' && g.FG == emu.Green {
+				return rowName(line)
+			}
 		}
 	}
 	return ""
@@ -494,7 +501,7 @@ func (r *hostRig) walk(want string) {
 		r.key("k") // to the top first: walking only down could pass it
 	}
 	for i := 0; i < 60; i++ {
-		if cursorLine(r.draw()) == want {
+		if r.cursorLine() == want {
 			return
 		}
 		r.key("j")
@@ -516,7 +523,7 @@ func twoMachines(r *hostRig) {
 	}
 }
 
-func TestSidebarHostsEmptyDrawsAsToday(t *testing.T) {
+func TestSidebarHostsEmptyShowsHostname(t *testing.T) {
 	r := newHostRig(t, "")
 	r.live = proto.StateSnapshot{Sessions: []proto.SnapSession{liveSession("api", 2), liveSession("notes")}}
 	r.session, r.pane = "api", "%2"
@@ -525,16 +532,21 @@ func TestSidebarHostsEmptyDrawsAsToday(t *testing.T) {
 	if without := strings.Join(r.draw(), "\n"); with != without {
 		t.Fatalf("an empty hosts list changed the drawing:\n%s\n--\n%s", with, without)
 	}
-	if strings.Contains(with, "laptop") || strings.Contains(with, "local") {
-		t.Fatalf("a machine header showed without hosts:\n%s", with)
+	if rowName(r.draw()[1]) != "laptop" {
+		t.Fatalf("missing local hostname:\n%s", with)
 	}
 }
 
 func TestSidebarSectionsTwoMachinesSameNames(t *testing.T) {
 	r := newHostRig(t, "")
 	twoMachines(r)
-	rows := strings.Join(r.draw(), "\n")
+	lines := r.draw()
+	rows := strings.Join(lines, "\n")
 	t.Logf("\n%s", rows)
+	if rowName(lines[1]) != "laptop" || strings.Count(rows, "laptop") != 1 ||
+		strings.Count(rows, "devbox") != 1 || !strings.Contains(rows, "│ devbox  ") {
+		t.Fatalf("expected one plain heading per host:\n%s", rows)
+	}
 	order := []string{"laptop", "api", "Claude", "notes", "devbox", "api", "web"}
 	at := 0
 	for _, frag := range order {
@@ -566,7 +578,7 @@ func TestSidebarStatusesAndClipping(t *testing.T) {
 	rows := r.draw()
 	text := strings.Join(rows, "\n")
 	t.Logf("\n%s", text)
-	for _, want := range []string{"no sessions", "offline", "connecting", "login needed", "not installed", "update needed", "a-very-long-machin…"} {
+	for _, want := range []string{"no sessions", "offline", "connecting", "login needed", "not installed", "update needed", "a-very-long-machine-…"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, text)
 		}
@@ -615,17 +627,55 @@ func TestSidebarHeaderColours(t *testing.T) {
 	}
 }
 
+func TestSidebarPreviousSessionMarker(t *testing.T) {
+	r := newHostRig(t, "")
+	twoMachines(r)
+	check := func(want string) {
+		t.Helper()
+		cv := r.drawCanvas()
+		var markers []string
+		host := ""
+		for y, line := range canvasText(cv) {
+			name := rowName(line)
+			if name == "laptop" || name == "devbox" {
+				host = name
+			}
+			if g, _ := cv.At(2, y); g.Char == '>' {
+				colour := map[emu.Color]string{emu.Green: "green", emu.DarkGrey: "grey"}[g.FG]
+				markers = append(markers, colour+" "+host+":"+name)
+			}
+		}
+		if got := strings.Join(markers, ", "); got != want {
+			t.Fatalf("markers %q, want %q", got, want)
+		}
+	}
+	check("green laptop:api")
+	r.session = "notes"
+	check("grey laptop:api, green laptop:notes")
+	r.focus()
+	r.key("k")
+	check("green laptop:api")
+	r.key("j")
+	check("grey laptop:api, green laptop:notes")
+	r.state = r.binds.MarkFocused(r.state, false)
+	r.attached, r.session = "devbox", "api"
+	r.hosts[0].Attached, r.hosts[1].Attached = false, true
+	r.hosts[0].Sessions = []SessionView{hostSession("local", "api"), hostSession("local", "notes")}
+	r.live.Sessions = []proto.SnapSession{liveSession("api")}
+	check("grey laptop:notes, green devbox:api")
+}
+
 func TestSidebarCursorWalksHeadersAndSessions(t *testing.T) {
 	r := newHostRig(t, "")
 	twoMachines(r)
 	// Unfocused it sits on the current session; focusing keeps it there.
-	if got := cursorLine(r.draw()); got != "api" {
+	if got := r.cursorLine(); got != "api" {
 		t.Fatalf("cursor starts on %q, want the current session api", got)
 	}
 	r.focus()
 	var stops []string
 	for i := 0; i < 5; i++ {
-		stops = append(stops, cursorLine(r.draw()))
+		stops = append(stops, r.cursorLine())
 		r.key("j")
 	}
 	if got, want := strings.Join(stops, ","), "api,notes,devbox,api,web"; got != want {
@@ -633,7 +683,7 @@ func TestSidebarCursorWalksHeadersAndSessions(t *testing.T) {
 	}
 	r.key("k")
 	r.key("k")
-	if got := cursorLine(r.draw()); got != "devbox" {
+	if got := r.cursorLine(); got != "devbox" {
 		t.Fatalf("k did not come back to the header: %q", got)
 	}
 }
@@ -647,7 +697,7 @@ func TestSidebarEnterOnRemoteSessionAndPreview(t *testing.T) {
 	r.walk("devbox")
 	r.key("j") // onto devbox:api
 	r.takeOps()
-	if cursorLine(r.draw()) != "api" {
+	if r.cursorLine() != "api" {
 		t.Fatalf("not on api:\n%s", strings.Join(r.draw(), "\n"))
 	}
 	ops, closed := r.key("Enter")
@@ -696,13 +746,13 @@ func TestSidebarCursorStableWhenFeedChanges(t *testing.T) {
 	// Rows appear above: devbox gains a session before web, laptop gains one.
 	r.hosts[1].Sessions = []SessionView{hostSession("devbox", "aaa"), hostSession("devbox", "api", 2, 3), hostSession("devbox", "web")}
 	r.live.Sessions = append([]proto.SnapSession{liveSession("zero")}, r.live.Sessions...)
-	if got := cursorLine(r.draw()); got != "web" {
+	if got := r.cursorLine(); got != "web" {
 		t.Fatalf("cursor jumped to %q", got)
 	}
 	// And rows vanish above it.
 	r.hosts[1].Sessions = []SessionView{hostSession("devbox", "web")}
 	r.live.Sessions = r.live.Sessions[2:]
-	if got := cursorLine(r.draw()); got != "web" {
+	if got := r.cursorLine(); got != "web" {
 		t.Fatalf("cursor jumped to %q after removal", got)
 	}
 	ops, _ := r.key("Enter")
@@ -995,13 +1045,13 @@ func TestSidebarScrollsAcrossSections(t *testing.T) {
 	r.focus()
 	for i := 0; i < 14; i++ {
 		r.key("j")
-		if cursorLine(r.draw()) == "" {
+		if r.cursorLine() == "" {
 			t.Fatalf("cursor scrolled out of view after %d moves:\n%s", i+1, strings.Join(r.draw(), "\n"))
 		}
 	}
 	for i := 0; i < 14; i++ {
 		r.key("k")
-		if cursorLine(r.draw()) == "" {
+		if r.cursorLine() == "" {
 			t.Fatalf("cursor scrolled out of view going up, move %d", i+1)
 		}
 	}

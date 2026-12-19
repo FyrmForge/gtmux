@@ -14,7 +14,7 @@ func TestPickerFilterCursor(t *testing.T) {
 	_, b := LoadClient("")
 	defer b.Close()
 	b.Hooks = WidgetHooks{
-		Workspace: func(*proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
+		Workspace: func(string, *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
 			return &proto.WorkspaceReply{Workspace: "w", Workspaces: []string{"w"}}, nil
 		},
 		Context: func() map[string]string { return map[string]string{} },

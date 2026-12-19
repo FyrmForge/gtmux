@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"reflect"
 	"testing"
 
@@ -825,7 +826,8 @@ end }
 // it registers no widget for it.
 func TestBundledSidebarModule(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "client.lua")
-	if err := os.WriteFile(path, []byte(`require("gtmux.sidebar"){ size = 30, name = "sb" }`), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(`gtmux.hostname = "laptop"
+require("gtmux.sidebar"){ size = 30, name = "sb" }`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, binds := LoadClient(path)
@@ -835,8 +837,8 @@ func TestBundledSidebarModule(t *testing.T) {
 		t.Fatalf("sidebar widget = %+v, want left dock, size 30, name sb, component+on_click+on_key", w)
 	}
 	cv, _, _, _ := binds.RunComponent(w.Component, nil, 30, 5, emu.White, emu.Black, 0)
-	if g, _ := cv.At(2, 1); g.Char != 'S' { // "SESSIONS" header inside the box
-		t.Errorf("cell (2,1) = %q, want S of SESSIONS", g.Char)
+	if row := canvasText(cv)[1]; !strings.HasPrefix(row, "│ laptop ") {
+		t.Errorf("expected hostname inside the box, got %q", row)
 	}
 	if err := os.WriteFile(path, []byte(`gtmux.options.status_bg = "red"`), 0o644); err != nil {
 		t.Fatal(err)

@@ -1023,7 +1023,9 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 	// output, the window list, and any transient server message.
 	currentStatus := func() *proto.StatusInfo {
 		p := windows[active].actor.active
+		command, pgid := p.foregroundCommand()
 		info := &proto.StatusInfo{
+			ImagePastePGID: pgid,
 			Vars: map[string]string{
 				"host":         hostname,
 				"session":      s.name,
@@ -1033,7 +1035,7 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 				"clock":        cachedClock,
 				"pane_id":      fmt.Sprintf("%%%d", p.id),
 				"pane_path":    p.cwdCached(),
-				"pane_command": p.currentCommand(),
+				"pane_command": command,
 				"pane_title":   p.term.Title(),
 			},
 			ServerShell: shellRunner.run(serverCmds),
@@ -4111,12 +4113,20 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
+	// Agents may defer opening an attachment until the prompt is sent.
+	images := make(map[string]time.Time)
 	fireHook("session-created") // the session is fully set up; run any session-created hook
 
 loop:
 	for {
 		select {
-		case <-ticker.C:
+		case now := <-ticker.C:
+			for path, expires := range images {
+				if !now.Before(expires) {
+					os.Remove(path)
+					delete(images, path)
+				}
+			}
 			globalUserOpts = reg.userOptsCopy() // pick up cross-session set -g @foo
 			refreshStatus()
 			if reg.snapshotsActive() {
@@ -4127,6 +4137,9 @@ loop:
 			pumpRender(vw)
 		case ev := <-s.events:
 			if frozen {
+				if e, ok := ev.(imagePasteEvent); ok && e.path != "" {
+					os.Remove(e.path)
+				}
 				if _, ok := ev.(unfreezeEvent); ok {
 					frozen = false
 				}
@@ -4342,6 +4355,18 @@ loop:
 					if destroyUnattached && len(attachments) == 0 {
 						done = true
 					}
+				}
+			case imagePasteEvent:
+				a := attachments[e.epoch]
+				if a == nil || a.readOnly || popups[e.epoch] != nil || !e.deliver(activeWindow().active) {
+					if e.path != "" {
+						os.Remove(e.path)
+					}
+					if a != nil {
+						sendTo(e.epoch, &proto.ServerMsg{ImagePasteError: "Image paste failed or active job changed"})
+					}
+				} else {
+					images[e.path] = time.Now().Add(time.Hour)
 				}
 			case clientInput:
 				if a := attachments[e.epoch]; a != nil && !a.readOnly {
@@ -4585,6 +4610,9 @@ loop:
 				log.Printf("gtmux kill-session -D %s: %v", s.name, err)
 			}
 		}
+	}
+	for path := range images {
+		os.Remove(path)
 	}
 	reg.removeThen(s.name, afterRemove)
 	if killReplyCh != nil {

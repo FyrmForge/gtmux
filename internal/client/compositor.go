@@ -1634,9 +1634,26 @@ func (c *compositor) apply(msg *proto.ServerMsg) []byte {
 
 	if msg.OpenPicker != nil {
 		c.picker = newPicker(msg.OpenPicker)
-		if c.others != nil {
-			c.picker.merge(c.others())
+		if c.picker.verb == "switch-session" && len(c.cfg.Hosts) > 0 {
+			label := c.machine
+			if label == "local" {
+				label = config.Hostname()
+			}
+			c.picker.qualifyAttached(c.machine, label)
+			if c.picker.finder() {
+				var cur machine
+				if c.machine != "local" {
+					cur = machine{Name: c.machine}
+				}
+				c.picker.hosts = watchList(c.cfg.Hosts, cur)
+			}
 		}
+		c.markAll(dirty)
+	}
+	// Background feeds drive a status retick when a machine comes online,
+	// drops out or changes its session list while the picker is open.
+	if p := c.picker; p != nil && p.verb == "switch-session" && c.others != nil &&
+		(msg.OpenPicker != nil || msg.Status != nil) && p.merge(c.others()) {
 		c.askFar()
 		c.markAll(dirty)
 	}
@@ -2874,7 +2891,14 @@ func (c *compositor) overlayRowFind(row int, line emu.Line) {
 	inL, inR := g.inLeft-g.left, g.inLeft-g.left+g.inW-1
 	switch {
 	case r == 0:
-		edge(inL, inR, '╭', '╮', pk.title, accent, accent, true)
+		title := pk.title
+		if len(pk.hosts) > 0 {
+			title += " · " + pk.hostLabel()
+			if pk.creating {
+				title = "new session on " + pk.hostLabel()
+			}
+		}
+		edge(inL, inR, '╭', '╮', title, accent, accent, true)
 	case r == 1:
 		put(inL, []rune{'│'}, accent, 0)
 		put(inR, []rune{'│'}, accent, 0)
@@ -2890,7 +2914,14 @@ func (c *compositor) overlayRowFind(row int, line emu.Line) {
 		put(x, q, emu.DefaultFG, emu.AttrBold)
 		put(inR-1-len(count), count, dim, 0)
 	case r == 2:
-		edge(inL, inR, '╰', '╯', "", accent, accent, false)
+		hint := ""
+		if len(pk.hosts) > 0 {
+			hint = "C-g host · C-o new"
+			if pk.creating {
+				hint = "C-g host · Enter create · Esc back"
+			}
+		}
+		edge(inL, inR, '╰', '╯', hint, accent, accent, true)
 	default:
 		lr, lh := r-3, g.h-3 // row within the list/preview boxes
 		lx0, lx1, rx0, rx1 := g.listL, g.listL+g.listW-1, g.listW, g.w-1
@@ -2927,6 +2958,17 @@ func (c *compositor) overlayRowFind(row int, line emu.Line) {
 			}
 			i, inner := lr-1, lh-2
 			scroll := max(0, pk.sel-(inner-1)) // keep the selection on screen
+			if i == 0 && len(view) == 0 && len(pk.hosts) > 0 {
+				message := "No matches"
+				if pk.filter == "" {
+					message = "No sessions available"
+				}
+				if pk.creating {
+					message = "Enter a session name"
+				}
+				rs := []rune(message)
+				put(lx0+3, rs[:min(len(rs), max(0, lx1-lx0-4))], dim, 0)
+			}
 			if i == 0 && len(view) == 0 && pk.palette != nil && strings.TrimSpace(pk.query()) != "" {
 				// Nothing to pick: Enter runs the line as typed — say so.
 				put(lx0+3, []rune("↵ run: "+pk.filter), dim, 0)
@@ -2963,7 +3005,9 @@ func (c *compositor) overlayRowFind(row int, line emu.Line) {
 					if sel {
 						gl.FG, gl.Mode = emu.White, emu.AttrBold
 					}
-					if j := x - lx0 - 3; j >= 0 && j < len(text) && x < lx1-1 {
+					if x == lx0+2 && pk.attachedRow == oi+1 {
+						gl.Char, gl.FG = '●', emu.Green
+					} else if j := x - lx0 - 3; j >= 0 && j < len(text) && x < lx1-1 {
 						gl.Char = text[j]
 						if hit[j] {
 							gl.FG, gl.Mode = accent, emu.AttrBold

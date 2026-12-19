@@ -149,11 +149,14 @@ type WindowInfo struct {
 // PromptLabel is "" outside a transient server message (run-shell output,
 // command errors); when set, PromptText is the message to show.
 type StatusInfo struct {
-	Vars        map[string]string
-	ServerShell map[string]string
-	Windows     []WindowInfo
-	PromptLabel string
-	PromptText  string
+	// A nonzero foreground process group advertises image paste support
+	// and pins a paste to the job that was active at the last status tick.
+	ImagePastePGID int
+	Vars           map[string]string
+	ServerShell    map[string]string
+	Windows        []WindowInfo
+	PromptLabel    string
+	PromptText     string
 	// Snapshot is the whole-server state the client caches each tick and exposes
 	// to Lua widgets (gtmux.sessions()/windows()/panes()/clients()). Nil until a
 	// client that uses widgets is attached (the server skips building it
@@ -367,6 +370,7 @@ type Ack struct {
 // ponytail: one envelope with optional fields, simplest way to multiplex a few
 // message types over a single gob stream. Revisit if the type list grows large.
 type ClientMsg struct {
+	ImagePaste    *ImagePaste
 	Attach        *Attach
 	Input         *Input
 	Mouse         *MouseEvent
@@ -498,14 +502,15 @@ type CopyDrag struct {
 // carry just a Status update (the clock ticking), just one pane's content
 // (a keystroke), or a full Layout+PaneContent set (attach, split, resize).
 type ServerMsg struct {
-	Workspace     *WorkspaceReply
-	Layout        *Layout
-	PaneContent   []PaneContent
-	Status        *StatusInfo
-	SessionList   *SessionList
-	Ack           *Ack
-	CopyModeEnter *CopyModeEnter
-	OpenPicker    *OpenPicker
+	ImagePasteError string
+	Workspace       *WorkspaceReply
+	Layout          *Layout
+	PaneContent     []PaneContent
+	Status          *StatusInfo
+	SessionList     *SessionList
+	Ack             *Ack
+	CopyModeEnter   *CopyModeEnter
+	OpenPicker      *OpenPicker
 	// SwitchSession asks the client to reconnect and attach to this session
 	// instead; the server closes the connection right after sending it.
 	SwitchSession string

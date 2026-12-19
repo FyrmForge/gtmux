@@ -21,6 +21,29 @@ import (
 	"github.com/FyrmForge/gtmux/internal/workspace"
 )
 
+// An explicit picker selection wins over the default for ordinary actions.
+// Never fall back to another machine if a selected host has disappeared.
+func workspaceHost(key string, cfg config.ClientConfig, cur machine) (machine, error) {
+	if key == "" {
+		return newHost(cfg.Hosts, cfg.NewSessionHost, cur), nil
+	}
+	if m, ok := machineByName(key, cfg.Hosts, cur); ok {
+		return m, nil
+	}
+	return machine{}, fmt.Errorf("no such machine %s", key)
+}
+
+func validWorkspaceAction(action []string) bool {
+	return len(action) == 3 && action[0] == "workspace-open" || len(action) == 6 && action[0] == "workspace-new"
+}
+
+func splitWorkspaceHost(action []string) (string, []string) {
+	if len(action) > 0 && validWorkspaceAction(action[:len(action)-1]) {
+		return action[len(action)-1], action[:len(action)-1]
+	}
+	return "", action
+}
+
 // workspaceQuery sends one WorkspaceRequest and returns the reply.
 func workspaceQuery(m machine, req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
 	reply, err := oneShotReply(m, &proto.ClientMsg{Workspace: req})
@@ -234,7 +257,7 @@ func Workspace(args []string) error {
 		} else {
 			var ok bool
 			var err error
-			if action, ok, err = pickStandalone(host, pos[0], inside, true, pos[1]); err != nil || !ok {
+			if action, ok, err = pickStandalone(&host, pos[0], inside, true, pos[1]); err != nil || !ok {
 				return err
 			}
 		}
@@ -250,7 +273,7 @@ func Workspace(args []string) error {
 		if project == "" {
 			var ok bool
 			var err error
-			if action, ok, err = pickStandalone(host, ws, inside, false, ""); err != nil || !ok {
+			if action, ok, err = pickStandalone(&host, ws, inside, false, ""); err != nil || !ok {
 				return err
 			}
 		}
@@ -327,19 +350,42 @@ func runAction(inside string, host machine, action []string) error {
 // pickStandalone runs gtmux.workspace.picker on a blank screen — no attached
 // session, no compositor: the component paints a canvas, keys feed its on_key,
 // and a workspace-open/-new op ends the loop with that action. Esc/close = !ok.
-func pickStandalone(host machine, ws, session string, isNew bool, name string) ([]string, bool, error) {
-	// A bad workspace name is a plain CLI error, not a full-screen picker
-	// holding only that error.
-	if _, err := workspaceQuery(host, &proto.WorkspaceRequest{Op: "list", Workspace: ws, Session: session}); err != nil {
-		return nil, false, err
-	}
+func pickStandalone(selected *machine, ws, session string, isNew bool, name string) ([]string, bool, error) {
 	cfg, binds := config.LoadClient(config.ClientConfigPath())
 	defer binds.Close()
+	host := *selected
+	// Inside a pane the CLI delegates to that pane's server. Outside,
+	// browse from this computer even if ordinary commands default elsewhere.
+	var hosts []config.HostView
+	if session == "" && !isNew && len(cfg.Hosts) > 0 {
+		host = machine{}
+		if err := ensureLocal(host); err != nil {
+			return nil, false, err
+		}
+		for _, m := range watchList(cfg.Hosts, host) {
+			hosts = append(hosts, config.HostView{Name: machineKey(m), Local: !isRemote(m), Hostname: config.Hostname()})
+		}
+	}
+	// With a host selector the user can still switch away from a machine
+	// that has no such workspace. Otherwise return the CLI error directly.
+	if len(hosts) == 0 {
+		if _, err := workspaceQuery(host, &proto.WorkspaceRequest{Op: "list", Workspace: ws, Session: session}); err != nil {
+			return nil, false, err
+		}
+	}
 	cache := bgcache.New(time.Second)
 	binds.Hooks = config.WidgetHooks{
-		// The picker's tick repaints, so a refresh needs no nudge of its own.
-		Workspace: func(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
-			return workspaceHook(cache, host, isRemote(host), req, nil, func(error) {})
+		Hosts: func() []config.HostView { return hosts },
+		Workspace: func(key string, req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
+			to := host
+			if key != "" {
+				var err error
+				to, err = workspaceHost(key, cfg, host)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return workspaceHook(cache, to, isRemote(to), req, nil, func(error) {})
 		},
 		Context: func() map[string]string { return map[string]string{"session": session} },
 	}
@@ -422,9 +468,16 @@ func pickStandalone(host machine, ws, session string, isNew bool, name string) (
 			for _, k := range decodeKeys(data) {
 				ops, closed := binds.RunKey(modal.OnKey, k, state)
 				for _, op := range ops {
-					if (len(op.Action) == 3 && op.Action[0] == "workspace-open") ||
-						(len(op.Action) == 6 && op.Action[0] == "workspace-new") {
-						return op.Action, true, nil
+					key, act := splitWorkspaceHost(op.Action)
+					if validWorkspaceAction(act) {
+						if key != "" {
+							to, err := workspaceHost(key, cfg, host)
+							if err != nil {
+								return nil, false, err
+							}
+							*selected = to
+						}
+						return act, true, nil
 					}
 				}
 				if closed {

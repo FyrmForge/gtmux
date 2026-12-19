@@ -903,6 +903,20 @@ func acceptConn(reg *registry, conn net.Conn) {
 			return
 		}
 		switch {
+		case m.ImagePaste != nil:
+			if !msg.Attach.ReadOnly {
+				// Finish the write on this connection before reading subsequent
+				// keys. Disk I/O never holds up the session or other clients.
+				e := prepareImagePaste(epoch, m.ImagePaste)
+				select {
+				case s.events <- e:
+				case <-s.gone:
+					if e.path != "" {
+						os.Remove(e.path)
+					}
+					return
+				}
+			}
 		case m.Input != nil:
 			s.events <- clientInput{epoch: epoch, data: m.Input.Data}
 		case m.Mouse != nil:

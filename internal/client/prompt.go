@@ -1,11 +1,13 @@
 package client
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/FyrmForge/gtmux/internal/config"
 	"github.com/FyrmForge/gtmux/internal/emu"
 	"github.com/FyrmForge/gtmux/internal/proto"
 )
@@ -323,8 +325,15 @@ type picker struct {
 	// far holds the rows merged in from other machines, by item index, that can
 	// show a preview (only when the server sent previews, so previews is padded
 	// to match items). asking is the one a request is out for.
-	far    map[int]*farRow
-	asking *farRow
+	hosts       []machine // local first, also includes machines with no sessions
+	scope       int       // 0 = all, otherwise a 1-based index into hosts
+	creating    bool
+	order       []int        // display order when other machines precede the attached one
+	attachedRow int          // 1-based index for the green marker in a multi-host finder
+	baseCount   int          // rows supplied by the attached server
+	others      []farMachine // last merged feed, in display order
+	far         map[int]*farRow
+	asking      *farRow
 }
 
 // farRow is a session on another machine listed in a session picker.
@@ -336,36 +345,148 @@ type farRow struct {
 
 // farMachine is an online machine other than the attached one, with its sessions.
 type farMachine struct {
-	m        machine
-	label    string
-	sessions []string
+	m              machine
+	label          string
+	sessions       []string
+	beforeAttached bool
 }
 
 func newPicker(m *proto.OpenPicker) *picker {
-	return &picker{title: m.Title, verb: m.Verb, items: m.Items, targets: m.Targets, filterable: m.Filter, previews: m.Previews, sel: m.Sel}
+	return &picker{baseCount: len(m.Items), title: m.Title, verb: m.Verb, items: m.Items, targets: m.Targets, filterable: m.Filter, previews: m.Previews, sel: m.Sel}
 }
 
-// merge lists the sessions of other machines after the attached machine's rows.
-// A row is labelled machine:session and its target is the machine:session form
-// switch-client routes, so Enter crosses machines like switch-client -t does.
-func (p *picker) merge(far []farMachine) {
-	if p.verb != "switch-session" {
-		return
+// Use the same searchable host:session label for every machine. Qualify
+// targets too, so a session named "devbox:api" on this host stays here.
+func (p *picker) qualifyAttached(key, label string) {
+	p.items, p.targets = slices.Clone(p.items), slices.Clone(p.targets)
+	// Keep the attached marker out of fuzzy matching and width calculations.
+	if p.finder() && p.sel >= 0 && p.sel < len(p.items) {
+		p.attachedRow = p.sel + 1
+		p.items[p.sel] = strings.TrimSuffix(p.items[p.sel], " (attached)")
 	}
-	padded := len(p.previews) > 0
-	for _, fm := range far {
-		for _, s := range fm.sessions {
-			p.items = append(p.items, fm.label+":"+s)
-			p.targets = append(p.targets, qualify(fm.m, s))
-			if padded {
-				p.previews = append(p.previews, nil)
-				if p.far == nil {
-					p.far = map[int]*farRow{}
-				}
-				p.far[len(p.items)-1] = &farRow{m: fm.m, local: s}
+	for i := range p.items {
+		p.items[i] = label + ":" + p.items[i]
+		p.targets[i] = key + ":" + p.targets[i]
+	}
+}
+
+// The finder always starts at the client computer, irrespective of
+// which server supplied the attached session. An empty host can still
+// be selected as the destination for a new session.
+func (p *picker) cycleHost(step int) {
+	first := 0
+	if p.creating {
+		first = 1
+	}
+	n := len(p.hosts) + 1 - first
+	p.scope = first + (p.scope-first+step+n)%n
+	p.sel = 0
+}
+
+func (p *picker) hostLabel() string {
+	if p.scope == 0 {
+		return "all hosts"
+	}
+	m := p.hosts[p.scope-1]
+	if !isRemote(m) {
+		return config.Hostname()
+	}
+	return machineName(m)
+}
+
+func (p *picker) startCreate() {
+	p.creating = true
+	if p.scope == 0 {
+		p.scope = 1
+	}
+	// Carry a typed host:name into the form without treating the host
+	// prefix as part of the new session's name.
+	if key, name, ok := strings.Cut(p.filter, ":"); ok {
+		for i, m := range p.hosts {
+			if key == machineKey(m) || !isRemote(m) && key == config.Hostname() {
+				p.scope, p.filter = i+1, name
+				break
 			}
 		}
 	}
+	p.sel = 0
+}
+
+// merge refreshes the rows from other machines. Feed updates can arrive
+// while the user is filtering or about to press Enter. Keep selection and
+// preview state by machine and session, even when rows move.
+func (p *picker) merge(far []farMachine) bool {
+	if p.verb != "switch-session" || slices.EqualFunc(p.others, far, func(a, b farMachine) bool {
+		return a.m == b.m && a.label == b.label && a.beforeAttached == b.beforeAttached && slices.Equal(a.sessions, b.sessions)
+	}) {
+		return false
+	}
+	p.others = far
+	selected := -1
+	if view := p.view(); p.sel >= 0 && p.sel < len(view) {
+		selected = view[p.sel]
+	}
+	old := make(map[string]int, len(p.targets)-p.baseCount)
+	for i := p.baseCount; i < len(p.targets); i++ {
+		old[p.targets[i]] = i
+	}
+	prev, rows, asking := p.previews, p.far, p.asking
+	selectedTarget := ""
+	if selected >= p.baseCount {
+		selectedTarget, selected = p.targets[selected], -1
+	}
+	p.items, p.targets = p.items[:p.baseCount], p.targets[:p.baseCount]
+	p.far, p.asking = nil, nil
+	if len(prev) > 0 {
+		p.previews = slices.Clone(prev[:p.baseCount])
+	}
+	p.order = nil
+	for _, fm := range far {
+		for _, s := range fm.sessions {
+			target := qualify(fm.m, s)
+			i := len(p.items)
+			if fm.beforeAttached {
+				p.order = append(p.order, i)
+			}
+			p.items = append(p.items, fm.label+":"+s)
+			p.targets = append(p.targets, target)
+			if target == selectedTarget {
+				selected = i
+			}
+			if len(prev) > 0 {
+				if p.far == nil {
+					p.far = make(map[int]*farRow)
+				}
+				var lines []emu.Line
+				r := &farRow{m: fm.m, local: s}
+				if j, ok := old[target]; ok && rows[j].m == fm.m {
+					r, lines = rows[j], prev[j]
+					if r == asking {
+						p.asking = r
+					}
+				}
+				p.far[i] = r
+				p.previews = append(p.previews, lines)
+			}
+		}
+	}
+	// Storage keeps the server rows together at the front for preview
+	// updates. Display them between the earlier and later hosts instead.
+	if before := len(p.order); before > 0 {
+		for i := range p.baseCount {
+			p.order = append(p.order, i)
+		}
+		for i := p.baseCount + before; i < len(p.items); i++ {
+			p.order = append(p.order, i)
+		}
+	}
+	view := p.view()
+	if pos := slices.Index(view, selected); pos >= 0 {
+		p.sel = pos
+	} else {
+		p.sel = max(0, min(p.sel, len(view)-1))
+	}
+	return true
 }
 
 // setFar stores the screen that came back for target, only if this popup asked
@@ -391,8 +512,15 @@ func (p *picker) view() []int {
 	idx := make([]int, 0, len(p.items))
 	var fuzzy []int
 	q := p.query()
-	for i, it := range p.items {
-		if pos, sub := matchPos(q, it); sub {
+	for j := range p.items {
+		i := j
+		if p.order != nil {
+			i = p.order[j]
+		}
+		if p.scope > 0 && !strings.HasPrefix(p.targets[i], machineKey(p.hosts[p.scope-1])+":") {
+			continue
+		}
+		if pos, sub := matchPos(q, p.items[i]); sub {
 			idx = append(idx, i)
 		} else if pos != nil {
 			fuzzy = append(fuzzy, i)
@@ -459,6 +587,13 @@ func (p *picker) move(d int) {
 }
 
 func (p *picker) commit() pickerResult {
+	if p.creating {
+		name := strings.TrimSpace(p.filter)
+		if name == "" {
+			return pickerResult{}
+		}
+		return pickerResult{done: true, action: []string{"picker-new-session", machineKey(p.hosts[p.scope-1]), name}}
+	}
 	v := p.view()
 	if p.sel < 0 || p.sel >= len(v) {
 		return pickerResult{done: true}
@@ -490,6 +625,10 @@ func (p *picker) feed(data []byte) pickerResult {
 			}
 			if j < len(data) {
 				switch string(data[i+2 : j+1]) {
+				case "Z":
+					if len(p.hosts) > 0 {
+						p.cycleHost(-1)
+					}
 				case "A":
 					p.move(-1)
 				case "B":
@@ -500,6 +639,23 @@ func (p *picker) feed(data []byte) pickerResult {
 			}
 		}
 		if p.filterable {
+			if len(p.hosts) > 0 {
+				switch b {
+				case 0x07, '\t': // C-g or Tab
+					p.cycleHost(1)
+					continue
+				case 0x0f: // C-o
+					if !p.creating {
+						p.startCreate()
+					}
+					continue
+				case 0x1b:
+					if p.creating {
+						p.creating = false
+						continue
+					}
+				}
+			}
 			if p.palette != nil {
 				switch b {
 				case '\r', '\n':

@@ -331,12 +331,17 @@ func (fs *feeds) others(hosts []machine, cur machine) []farMachine {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	var out []farMachine
+	before := true
 	for _, m := range watchList(hosts, cur) {
-		f := fs.byKey[keyOf(m)]
-		if sameMachine(m, cur) || f == nil || f.st.status != statusOnline || f.st.snap == nil {
+		if sameMachine(m, cur) {
+			before = false
 			continue
 		}
-		fm := farMachine{m: m, label: machineName(m)}
+		f := fs.byKey[keyOf(m)]
+		if f == nil || f.st.status != statusOnline || f.st.snap == nil {
+			continue
+		}
+		fm := farMachine{m: m, label: machineName(m), beforeAttached: before}
 		if !isRemote(m) {
 			fm.label = config.Hostname()
 		}

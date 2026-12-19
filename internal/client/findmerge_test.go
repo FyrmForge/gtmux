@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/FyrmForge/gtmux/internal/config"
@@ -56,7 +57,7 @@ func TestFeedsOthers(t *testing.T) {
 
 	// Attached to legion: this computer first, by hostname, then gpu.
 	got = fs.others(hosts, legion)
-	if len(got) != 2 || got[0].label != config.Hostname() || isRemote(got[0].m) || got[1].label != "gpu" {
+	if len(got) != 2 || !got[0].beforeAttached || got[1].beforeAttached || got[0].label != config.Hostname() || isRemote(got[0].m) || got[1].label != "gpu" {
 		t.Fatalf("others from legion = %+v", got)
 	}
 
@@ -234,5 +235,96 @@ func TestFarPreviewSharesTargetWithDock(t *testing.T) {
 	c.pickerFeed([]byte("legion:x"))
 	if !c.setPreview("legion:x", snapOf("hi")) || c.preview == nil || p.previews[2] == nil {
 		t.Fatalf("dock %v popup %v", c.preview, p.previews)
+	}
+}
+
+func TestFinderRefreshKeepsSelectionAndPreview(t *testing.T) {
+	p := findPicker()
+	p.qualifyAttached("local", "laptop")
+	dev := machine{Name: "devbox"}
+	gpu := machine{Name: "gpu"}
+	p.filter = "api"
+	if len(p.view()) != 0 {
+		t.Fatal("unexpected match before the feed arrived")
+	}
+	p.merge([]farMachine{{m: dev, label: "devbox", sessions: []string{"api"}}})
+	p.far[2].asked = true
+	if !p.setFar("devbox:api", snapOf("right preview")) {
+		t.Fatal("preview dropped")
+	}
+	far := []farMachine{{m: gpu, label: "gpu", sessions: []string{"api"}}, {m: dev, label: "devbox", sessions: []string{"aaa", "api"}}}
+	p.merge(far)
+	if got := p.commit().action; !slices.Equal(got, []string{"switch-session", "devbox:api"}) || p.sel != 1 {
+		t.Fatalf("selection moved: %q, index %d", got, p.sel)
+	}
+	if p.previews[4] == nil || p.previews[2] != nil || p.merge(far) {
+		t.Fatal("preview moved to the wrong machine or unchanged feed rebuilt the list")
+	}
+	p.merge(nil)
+	if len(p.view()) != 0 || len(p.items) != 2 || len(p.previews) != 2 || p.commit().action != nil {
+		t.Fatal("disconnected sessions still selectable")
+	}
+	p.filter = "laptop:b"
+	if got := p.commit().action; !slices.Equal(got, []string{"switch-session", "local:b"}) {
+		t.Fatalf("local hostname filter: %q", got)
+	}
+}
+
+func TestFinderSameOrderFromEveryMachine(t *testing.T) {
+	hosts := []machine{{}, {Name: "devbox"}, {Name: "gpu"}}
+	labels := []string{"laptop", "devbox", "gpu"}
+	for cur, m := range hosts {
+		p := findPicker()
+		p.qualifyAttached(machineKey(m), labels[cur])
+		var feeds []farMachine
+		for i, h := range hosts {
+			if i != cur {
+				feeds = append(feeds, farMachine{m: h, label: labels[i], sessions: []string{"a", "b"}, beforeAttached: i < cur})
+			}
+		}
+		p.merge(feeds)
+		if p.sel != 2*cur || p.previews[p.view()[p.sel]] == nil || p.commit().action[1] != qualify(m, "a") {
+			t.Fatalf("wrong selection or preview from %s: %v", labels[cur], p.sel)
+		}
+		for query, want := range map[string]string{
+			"":         "laptop:a,laptop:b,devbox:a,devbox:b,gpu:a,gpu:b",
+			":a":       "laptop:a,devbox:a,gpu:a",
+			"attached": "",
+		} {
+			p.filter = query
+			var got []string
+			for _, i := range p.view() {
+				got = append(got, p.items[i])
+			}
+			if strings.Join(got, ",") != want {
+				t.Errorf("from %s filter %q got %v", labels[cur], query, got)
+			}
+		}
+	}
+}
+
+func TestSessionFinderHostScopeAndCreation(t *testing.T) {
+	p := findPicker()
+	p.qualifyAttached("devbox", "devbox")
+	p.hosts = []machine{{}, {Name: "devbox"}, {Name: "empty"}}
+	p.merge([]farMachine{{label: "laptop", beforeAttached: true, sessions: []string{"a"}}})
+	p.feed([]byte("\t"))
+	if got := p.commit().action; !slices.Equal(got, []string{"switch-session", "local:a"}) {
+		t.Fatalf("local scope: %q", got)
+	}
+	p.feed([]byte("\x1b[Z\x1b[Z")) // all, then empty
+	if p.hostLabel() != "empty" || len(p.view()) != 0 {
+		t.Fatalf("unexpected empty scope %s %v", p.hostLabel(), p.view())
+	}
+	if got := p.feed([]byte("\x0f\r")); got.done {
+		t.Fatal("empty name submitted")
+	}
+	if got := p.feed([]byte("fresh\r")).action; !slices.Equal(got, []string{"picker-new-session", "empty", "fresh"}) {
+		t.Fatalf("empty host create: %q", got)
+	}
+	p = findPicker()
+	p.hosts = []machine{{}, {Name: "devbox"}}
+	if got := p.feed([]byte("devbox:my work\x0f\r")).action; !slices.Equal(got, []string{"picker-new-session", "devbox", "my work"}) {
+		t.Fatalf("qualified create: %q", got)
 	}
 }

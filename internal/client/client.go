@@ -557,12 +557,15 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 			Hosts: func() []config.HostView {
 				return fd.view(liveCfg.Load().Hosts, *curMachine.Load())
 			},
-			// The picker lists the machine a new session would open on. Called
+			// A picker can select a host separately from new_session_host. Called
 			// under compMu, so anything that is not this laptop goes through the
 			// cache and never waits for ssh.
-			Workspace: func(req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
+			Workspace: func(host string, req *proto.WorkspaceRequest) (*proto.WorkspaceReply, error) {
 				cur, cfg := *curMachine.Load(), liveCfg.Load()
-				to := newHost(cfg.Hosts, cfg.NewSessionHost, cur)
+				to, err := workspaceHost(host, *cfg, cur)
+				if err != nil {
+					return nil, err
+				}
 				if !sameMachine(to, cur) { // the session in the request lives elsewhere
 					r := *req
 					r.Session = ""
@@ -727,6 +730,25 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 			}
 			plain(r)
 			return action, true
+		case "picker-new-session":
+			if len(action) != 3 {
+				return action, true
+			}
+			to, ok := machineByName(action[1], cfg.Hosts, cur)
+			if !ok {
+				say("no such machine "+action[1], noticeTTL)
+				return action, true
+			}
+			// The server's new-session command only creates a detached
+			// session. Use the handoff for same-host creation too.
+			dir := ""
+			if !isRemote(to) {
+				dir = cwd
+			}
+			sw.start(to, "creating "+action[2]+" on "+machineLabel(to), "", func() (string, error) {
+				return createSession(to, action[2], dir)
+			})
+			return action, true
 		case "new-session":
 			to, name, dir, cross, act := routeNewSession(action, *cfg, cur)
 			if !cross {
@@ -776,10 +798,15 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 			}
 			return action, true
 		case "workspace-open", "workspace-new":
-			if len(action) != map[string]int{"workspace-open": 3, "workspace-new": 6}[action[0]] {
+			host, action := splitWorkspaceHost(action)
+			to, err := workspaceHost(host, *cfg, cur)
+			if err != nil {
+				say(err.Error(), noticeTTL)
+				return action, true
+			}
+			if !validWorkspaceAction(action) {
 				return action, false
 			}
-			to := newHost(cfg.Hosts, cfg.NewSessionHost, cur)
 			if sameMachine(to, cur) {
 				return action, false
 			}
@@ -1071,11 +1098,71 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 			}
 		}
 
+		// Clipboard reads run on the input goroutine, outside both locks. This
+		// preserves key order (especially Enter) while rendering, the watchdog
+		// and reconnects continue. Never move clipboard data to a new link.
+		pasteImage := func() bool {
+			host := curMachine.Load()
+			if readOnly || !isRemote(*host) || offline.Load() {
+				return false
+			}
+			cfg := liveCfg.Load()
+			if h := findHost(cfg.Hosts, host.Name); h != nil && h.DisableImagePaste {
+				return false
+			}
+			encMu.Lock()
+			enc := rawEnc
+			encMu.Unlock()
+			compMu.Lock()
+			var req *proto.ImagePaste
+			if comp != nil && comp.machine == machineKey(*host) {
+				req = comp.imageTarget()
+			}
+			compMu.Unlock()
+			if req == nil || enc == nil {
+				return false
+			}
+
+			data, err := clipboardImage()
+			if err != nil {
+				say("Image paste: "+err.Error(), noticeTTL)
+				return true
+			}
+			// A mouse click, another client or a config reload may have
+			// changed the destination while the clipboard tool was running.
+			compMu.Lock()
+			current := comp.imageTarget()
+			compMu.Unlock()
+			if data != nil && (cfg != liveCfg.Load() || current == nil || current.PaneID != req.PaneID ||
+				current.PGID != req.PGID || current.Command != req.Command || current.Template != req.Template) {
+				say("Image paste cancelled: target changed", noticeTTL)
+				return true
+			}
+			encMu.Lock()
+			defer encMu.Unlock()
+			if enc != rawEnc || host != curMachine.Load() {
+				return true
+			}
+			if data == nil {
+				return false
+			}
+			req.Data = data
+			enc.Encode(&proto.ClientMsg{ImagePaste: req})
+			return true
+		}
+
 		// forward keys that aren't consumed by the prefix/bind machine, run
 		// prefix binds, and translate prefix+arrow into select/resize actions.
 		processInput := func(pass []byte) {
 			bd := curBinds() // snapshot the live bind table for this input batch
 			var fwd []byte
+			tryPaste := func() bool {
+				if len(fwd) > 0 {
+					send(&proto.ClientMsg{Input: &proto.Input{Data: fwd}})
+					fwd = nil
+				}
+				return pasteImage()
+			}
 
 			// finishEsc routes a fully-decoded escape sequence. name is the
 			// canonical bind token ("" if the bytes have no token); csiSeq is the
@@ -1131,6 +1218,10 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 						runOps(ops)
 						return
 					}
+				}
+				// Kitty repeat/release events are not fresh paste requests.
+				if name == "C-v" && (csiSeq == "118;5u" || csiSeq == "118;5:1u" || csiSeq == "27;5;118~") && tryPaste() {
+					return
 				}
 				fwd = append(fwd, raw...)
 			}
@@ -1257,6 +1348,9 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 						runOps(ops)
 						continue
 					}
+				}
+				if b == 0x16 && tryPaste() {
+					continue
 				}
 				fwd = append(fwd, b)
 			}
@@ -1832,6 +1926,10 @@ func runGroup(session string, create bool, groupTarget string, readOnly bool, re
 				break
 			}
 			mon.recv(time.Now())
+			if msg.ImagePasteError != "" {
+				say(msg.ImagePasteError, noticeTTL)
+				continue
+			}
 			if msg.Pong != nil {
 				mon.ponged(msg.Pong.Sent, time.Now())
 				continue

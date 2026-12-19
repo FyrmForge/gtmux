@@ -7,7 +7,8 @@
 -- the session switcher: j/k walks the SESSION rows (agents are context, not
 -- stops), the pane area previews the one you're on WITHOUT switching, Enter
 -- commits, Esc backs out. The preview is a snapshot per row, not a live feed.
--- Unfocused, the cursor sits on the session you're attached to.
+-- The green cursor follows the attached session until the dock takes focus.
+-- A grey marker points to the previous session across all hosts.
 --
 -- With gtmux.hosts{...} configured the list gains one section per machine, in
 -- that order (this laptop first, under its hostname). A section header is a
@@ -17,7 +18,7 @@
 -- (else its first, else makes one); the machine you are on goes to your most
 -- recent other session; login needed / not installed / update needed hand the
 -- terminal over to sign in or install, offline retries now. sort and the
--- cursor are per machine. Without hosts nothing of this shows.
+-- cursor are per machine. Without configured hosts the local hostname stays at the top.
 --
 -- Usage (all fields optional, defaults shown):
 --   require("gtmux.sidebar"){
@@ -118,6 +119,7 @@ return function(opts)
   -- attach starts with only the current session known. Drives sort = "recent"
   -- and where a machine header takes you.
   local lastUsed, useClock, lastCur = {}, 0, nil
+  local previousKey = nil
   local curName = nil  -- attached session at the last draw, for header actions
 
   local statusText = {
@@ -169,7 +171,7 @@ return function(opts)
   -- sections returns what to draw, one entry per machine: { mk, label, status,
   -- attached, opt, sessions = { { name, target, agents } } }. The attached
   -- machine reads the live sources, so it stays instant; the others come from
-  -- the background feeds. Without hosts it is one unlabelled section.
+  -- the background feeds. Without hosts it is one section with a fixed heading.
   local function sections(ctx, bySession)
     local hosts = gtmux.hosts()
     local key = ""
@@ -187,7 +189,7 @@ return function(opts)
       end
       return sec
     end
-    if #hosts == 0 then return { live(nil) }, key, false end
+    if #hosts == 0 then return { live(gtmux.hostname) }, key, false end
     local out, found = {}, false
     for _, h in ipairs(hosts) do
       local label = h["local"] and h.hostname or h.name
@@ -254,7 +256,6 @@ return function(opts)
       local inner = ui:box(0, 0, ui.w, ui.h, "fg=" .. edge .. ",rounded")
       if not inner then return end -- canvas under 2 rows: no interior to draw in
       ui:text(2, 0, " gtmux ", "fg=" .. edge .. ",bold")
-      inner:text(1, 0, "SESSIONS", "fg=cyan,bold")
 
       local ctx = gtmux.context()
       local cur, focusedPane = ctx.session, ctx.pane
@@ -273,6 +274,10 @@ return function(opts)
       end
 
       local secs, attachedKey, multi = sections(ctx, bySession)
+      local listTop = multi and 0 or 1
+      if not multi then
+        inner:text(1, 0, (clip(secs[1].label, inner.w - 2)), "fg=cyan,bold")
+      end
       curName = cur
       -- Marks changed here while on another machine reach its server on attach,
       -- before this draw adds its own.
@@ -289,6 +294,7 @@ return function(opts)
       local curKey = (cur and cur ~= "") and (attachedKey .. "\0" .. cur) or nil
       -- Tracked always, not only for sort = "recent": header Enter needs it.
       if curKey and curKey ~= lastCur then
+        previousKey = lastCur
         useClock = useClock + 1
         lastUsed[curKey], lastCur = useClock, curKey
       end
@@ -297,7 +303,7 @@ return function(opts)
       -- be taller than the dock, and painting straight to the canvas would clip
       -- the cursor out of sight instead of scrolling to it.
       items, rowTarget = {}, {}
-      local rows = {}   -- { col, text, style, target, n } in list order; text "" = spacer
+      local rows = {}   -- { col, text, style, target } in list order; text "" = spacer
       local function add(col, text, style, target)
         rows[#rows + 1] = { col = col, text = text, style = style, target = target }
         return #rows
@@ -305,18 +311,12 @@ return function(opts)
 
       for _, sec in ipairs(secs) do
         if multi then
-          -- A heading: the machine's name with a rule running out from it, in
-          -- bold, nothing a session row looks like. A machine that is down
-          -- says why on the line under it.
           if #rows > 0 then add(1, "") end
           local hs = sec.status
           local style = "fg=cyan,bold"
           if hs ~= "online" then style = statusStyle[hs] == act and act or "fg=dark_grey,bold" end
           local it = { key = sec.mk .. "\0", header = sec }
-          local name, n = clip(sec.label, inner.w - 4)
-          local r = add(3, name, style, it)
-          rows[r].n = n
-          it.row = r
+          it.row = add(1, (clip(sec.label, inner.w - 2)), style, it)
           items[#items + 1] = it
           if statusText[hs] then
             add(3, (clip(statusText[hs], inner.w - 4)), statusStyle[hs], it)
@@ -350,7 +350,6 @@ return function(opts)
           end
           firstSession = false
           prevWasCur = isCur
-          -- The current session is colour only: "> " is the cursor now.
           local it = { key = sec.mk .. "\0" .. s.name, target = s.target }
           it.row = add(3, s.name, isCur and "fg=green,bold" or "fg=white", it)
           items[#items + 1] = it
@@ -391,25 +390,24 @@ return function(opts)
       end
       if items[sel] then selKey = items[sel].key end
 
-      -- Scroll just enough to keep the cursor's row on screen. List area is
-      -- every inner row below the SESSIONS header.
-      local avail = math.max(1, inner.h - 1)
+      -- With multiple hosts the headings scroll with their sessions.
+      local avail = math.max(1, inner.h - listTop)
       local selRow = items[sel] and items[sel].row or 1
       if selRow < scrollTop then scrollTop = selRow end
       if selRow > scrollTop + avail - 1 then scrollTop = selRow - avail + 1 end
       scrollTop = math.min(math.max(scrollTop, 1), math.max(1, #rows - avail + 1))
 
       for i = scrollTop, math.min(#rows, scrollTop + avail - 1) do
-        local r, ry = rows[i], 1 + i - scrollTop -- ry: inner row
+        local r, ry = rows[i], listTop + i - scrollTop -- ry: inner row
         if r.text ~= "" then inner:text(r.col, ry, r.text, r.style) end
-        if r.n then -- a header: the rule that runs out from the name
-          local len = inner.w - r.n - 5
-          if len > 0 then inner:text(r.col + r.n + 1, ry, string.rep("─", len), "fg=dark_grey") end
+        if r.target then
+          rowTarget[ry + 1] = r.target -- on_click gets PARENT rows
+          if i == selRow then
+            inner:text(r.target.header and 0 or 1, ry, ">", "fg=green,bold")
+          elseif previousKey and r.target.key == previousKey then
+            inner:text(1, ry, ">", "fg=dark_grey")
+          end
         end
-        if r.target then rowTarget[ry + 1] = r.target end -- on_click gets PARENT rows
-      end
-      if items[sel] and selRow >= scrollTop and selRow <= scrollTop + avail - 1 then
-        inner:text(1, 1 + selRow - scrollTop, ">", st.focused and "fg=green,bold" or "fg=dark_grey")
       end
 
       -- Only the attached machine's own panes can be gone from it. Skipped
