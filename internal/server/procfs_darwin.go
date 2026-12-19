@@ -3,6 +3,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -53,3 +55,28 @@ func procCwd(pid int) string {
 // /usr/bin/codex` -> "codex") from /proc/<pid>/cmdline; the sysctl equivalent
 // (KERN_PROCARGS2) is a separate job, and nobody has asked for it yet.
 func procCommand(pid int) string { return procComm(pid) }
+
+// KERN_PROCARGS2 has argc, the executable path, padding, argv and env.
+// Stop after argc so environment entries cannot be mistaken for CLI flags.
+func procArgs(pid int) []string {
+	b, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil || len(b) < 4 {
+		return nil
+	}
+	argc := binary.NativeEndian.Uint32(b)
+	_, b, ok := bytes.Cut(b[4:], []byte{0})
+	if !ok {
+		return nil
+	}
+	b = bytes.TrimLeft(b, "\x00")
+	var args []string
+	for range argc {
+		arg, rest, ok := bytes.Cut(b, []byte{0})
+		if !ok {
+			return nil
+		}
+		args = append(args, string(arg))
+		b = rest
+	}
+	return args
+}

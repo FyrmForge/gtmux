@@ -23,6 +23,24 @@ mouse); the server exposes actions and holds state.
   tmux divergence (`#client()` / `#server()` shell sides).
 - **E2E_HARNESS.md** — the full-stack pty test harness and its backends.
 
+## Codex activity in the sidebar
+
+The Codex spinner stays on while a subagent works, even when the main
+thread is idle. With a Codex pane in the sidebar snapshot, the gtmux
+server checks the local Codex app server every three seconds. It uses
+the control socket under `$CODEX_HOME` (default `~/.codex`) and requests
+metadata for loaded threads without turn history. After discovery, it
+skips workers from projects without a Codex pane.
+
+gtmux matches the directory (including `-C` or `--cd`) and title to one main thread, then
+checks workers in that session. If the main thread or any worker needs
+approval or input, the sidebar shows a yellow ⚠ and the pane state becomes
+`waiting`. The spinner returns if work continues after you respond.
+
+If a thread disappears during a poll, other sessions keep their status.
+The sidebar falls back to the pane title if the socket is unavailable,
+the match is ambiguous, or more than 64 threads are loaded.
+
 ## Several machines
 
 One gtmux client here, a gtmux server on each machine, joined over plain

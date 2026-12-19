@@ -271,11 +271,16 @@ func (p *pane) respawn(sessionName, command string) error {
 // not just the login shell, so it tracks into vim/nvim/etc. The name lookup
 // is per-platform (procfs_*.go): /proc on Linux, sysctl on macOS.
 func (p *pane) currentCommand() string {
+	command, _ := p.foregroundCommand()
+	return command
+}
+
+func (p *pane) foregroundCommand() (string, int) {
 	pgid, err := unix.IoctlGetInt(int(p.pty.Fd()), unix.TIOCGPGRP)
 	if err != nil {
-		return ""
+		return "", 0
 	}
-	return procCommand(pgid)
+	return procCommand(pgid), pgid
 }
 
 // screenTailRows is how many of a pane's bottom rows feed

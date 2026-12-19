@@ -1264,13 +1264,14 @@ type agentChange struct {
 // agentTracker is the agent classifier for one machine's panes. Pane ids repeat
 // across machines, so every machine gets its own. agentDefs comes from the
 // binds VM at rebuildWidgets; agentState is the derived per-pane state
-// ("busy"/"done"/"idle", absent = not an agent pane); agentBell tracks
+// ("busy"/"waiting"/"done"/"idle", absent = not an agent pane); agentBell tracks
 // per-window bell flags for its own edge detection (detectAlerts consumes
 // alertPrev first).
 type agentTracker struct {
 	agentDefs    []config.AgentDef
 	agentState   map[int]string
 	agentBell    map[string]bool
+	deferredBell map[int]bool // pane bells masked by cached Codex activity
 	agentSeeded  bool
 	pendingAgent []agentChange
 }
@@ -1288,6 +1289,7 @@ func (c *agentTracker) detectAgentStates(snap *proto.StateSnapshot) {
 	if c.agentState == nil {
 		c.agentState = map[int]string{}
 		c.agentBell = map[string]bool{}
+		c.deferredBell = map[int]bool{}
 	}
 	seen := map[int]bool{}
 	for _, s := range snap.Sessions {
@@ -1306,6 +1308,7 @@ func (c *agentTracker) detectAgentStates(snap *proto.StateSnapshot) {
 				}
 				if def == nil {
 					delete(c.agentState, p.ID)
+					delete(c.deferredBell, p.ID)
 					continue
 				}
 				prev := c.agentState[p.ID]
@@ -1313,25 +1316,34 @@ func (c *agentTracker) detectAgentStates(snap *proto.StateSnapshot) {
 				if state == "" {
 					state = "idle"
 				}
-				// Busy shows up two ways: a title marker (any of Claude Code's
-				// spinner frames) or text on the pane's bottom rows (opencode's
-				// "esc interrupt" hint, which never reaches the title).
-				busy := def.BusyScreen != "" && strings.Contains(p.ScreenTail, def.BusyScreen)
+				// Background workers can outlast the title spinner and screen hints.
+				busy := p.AgentActivity == "busy" || (def.BusyScreen != "" && strings.Contains(p.ScreenTail, def.BusyScreen))
 				for _, m := range def.Busy {
 					if strings.Contains(p.Title, m) {
 						busy = true
 						break
 					}
 				}
+				// A bell can arrive before the next Codex poll clears a worker
+				// or prompt. Deliver it once activity stops, unless already seen.
+				focused := s.Attached && w.Active && p.Active
+				if focused {
+					delete(c.deferredBell, p.ID)
+				} else if bellEdge && p.AgentActivity != "" {
+					c.deferredBell[p.ID] = true
+				}
 				switch {
+				case p.AgentActivity == "waiting":
+					state = "waiting"
 				case busy:
 					state = "busy"
-				case bellEdge:
+				case bellEdge || c.deferredBell[p.ID]:
+					delete(c.deferredBell, p.ID)
 					state = "done"
-				case prev == "busy":
+				case prev == "busy" || prev == "waiting":
 					state = "idle" // busy marker gone without a bell
 				}
-				if state == "done" && s.Attached && w.Active && p.Active {
+				if state == "done" && focused {
 					state = "idle" // looking at it acknowledges the done flag
 				}
 				c.agentState[p.ID] = state
@@ -1348,6 +1360,7 @@ func (c *agentTracker) detectAgentStates(snap *proto.StateSnapshot) {
 	for id := range c.agentState {
 		if !seen[id] {
 			delete(c.agentState, id)
+			delete(c.deferredBell, id)
 		}
 	}
 	c.agentSeeded = true

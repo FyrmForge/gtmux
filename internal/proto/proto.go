@@ -218,6 +218,9 @@ type PaneInfo struct {
 	// touches the title while working. Clients get PaneContent only for the
 	// window they display, so the snapshot carries this for every pane.
 	ScreenTail string
+	// AgentActivity supplements title detection with "busy" for working
+	// subagents or "waiting" for input or approval anywhere in the session.
+	AgentActivity string
 }
 
 // SnapClient is one attached client exposed to gtmux.clients().

@@ -716,7 +716,7 @@ type AgentDef struct {
 }
 
 // RunAgentState fires "agent-state" with a pane object carrying the agent's
-// command and its new state ("busy" | "done" | "idle").
+// command and its new state ("busy" | "waiting" | "done" | "idle").
 func (c *ClientBinds) RunAgentState(session string, window, paneID int, command, state string) []BindOp {
 	return c.RunPaneEvent("agent-state", session, window, paneID,
 		map[string]lua.LValue{"command": lua.LString(command), "state": lua.LString(state)})
@@ -743,7 +743,7 @@ type WidgetHooks struct {
 	Expand   func(string) string         // gtmux.expand()
 	Option   func(string) string         // gtmux.get_option()
 	// AgentState reports the client's classified agent state for a pane id
-	// ("busy"/"done"/"idle" per gtmux.agents{}, "" = not an agent pane / no
+	// ("busy"/"waiting"/"done"/"idle" per gtmux.agents{}, "" = not an agent pane / no
 	// classifier). Surfaced as the `state` field on find_panes rows.
 	AgentState func(paneID int) string
 	// DockVisible reports whether a named dock is currently on screen (it can be

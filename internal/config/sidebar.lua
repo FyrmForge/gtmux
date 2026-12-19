@@ -144,13 +144,13 @@ return function(opts)
   -- glyphFor classifies one agent pane: the glyph + style that say whether it's
   -- working, blocked on you, or done. State comes from the client's agent
   -- classifier (gtmux.agents{} -> find_panes row .state): "busy" while the busy
-  -- marker shows, "done"/"idle" when the agent stopped for you, "" = no
+  -- marker shows, "waiting" for a prompt, "done"/"idle" when the agent stopped for you, "" = no
   -- classifier matched. One classifier for the sidebar, #{pane_agent_state} and
   -- gtmux.on("agent-state") -- tune gtmux.agents{} to affect them all.
   -- focusedPane is nil for a machine you are not attached to: its pane ids
   -- mean nothing next to the one you are focused on.
   local function glyphFor(p, focusedPane, sec)
-    if p.title:find("Action Required", 1, true) then    -- codex: permission prompt
+    if p.state == "waiting" or p.title:find("Action Required", 1, true) then
       setSeen(sec, p.id, false)
       return "⚠", "fg=yellow,bold"                      -- blocked on you
     elseif p.state == "busy" then

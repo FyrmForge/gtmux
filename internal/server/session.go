@@ -987,11 +987,14 @@ func (s *session) run(reg *registry, cols, rows int, cwd, groupTarget string, re
 				if p.cmd != nil && p.cmd.Process != nil {
 					pid = p.cmd.Process.Pid
 				}
+				command, pgid := p.foregroundCommand()
+				dir, title := p.cwdCached(), p.term.Title()
 				sw.Panes = append(sw.Panes, proto.PaneInfo{
 					Number: j + paneBaseIndex, ID: p.id,
-					Command: p.currentCommand(), Path: p.cwdCached(), Title: p.term.Title(),
-					ScreenTail: p.screenTail(),
-					PID:        pid, Active: p == w.active, Marked: p.marked,
+					Command: command, Path: dir, Title: title,
+					AgentActivity: codexPaneActivity(command, dir, title, pgid),
+					ScreenTail:    p.screenTail(),
+					PID:           pid, Active: p == w.active, Marked: p.marked,
 					Width: p.rect.Cols, Height: p.rect.Rows,
 				})
 			}

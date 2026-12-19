@@ -101,3 +101,53 @@ func TestDetectAgentStatesBusyFrames(t *testing.T) {
 		c.drainAgentChanges()
 	}
 }
+
+// A worker prompt must stay visible over both a title spinner and a bell,
+// even in the focused pane. Clearing the prompt restores normal detection.
+func TestCodexPromptPriority(t *testing.T) {
+	c := newCompositor()
+	c.agentDefs = []config.AgentDef{{Match: "codex", Busy: []string{"⠼"}}}
+	check := func(title, activity, want string) {
+		t.Helper()
+		s := snap("codex", title, true, true)
+		s.Sessions[0].Windows[0].Panes[0].AgentActivity = activity
+		c.detectAgentStates(s)
+		if got := c.agentState[7]; got != want {
+			t.Fatalf("title %q, activity %q: got %q, want %q", title, activity, got, want)
+		}
+	}
+	check("⠼ Plan", "", "busy")
+	check("⠼ Plan", "waiting", "waiting")
+	check("⠼ Plan", "", "busy")
+	check("Plan", "waiting", "waiting")
+	check("Plan", "", "idle")
+}
+
+func TestCodexDeferredBell(t *testing.T) {
+	for _, activity := range []string{"busy", "waiting"} {
+		t.Run(activity, func(t *testing.T) {
+			c := newCompositor()
+			c.agentDefs = []config.AgentDef{{Match: "codex"}}
+			tick := func(signal string, bell, focused bool, want string) {
+				t.Helper()
+				s := snap("codex", "Plan | repo", bell, focused)
+				s.Sessions[0].Windows[0].Panes[0].AgentActivity = signal
+				c.detectAgentStates(s)
+				if got := c.agentState[7]; got != want {
+					t.Fatalf("state %q, want %q", got, want)
+				}
+			}
+			tick(activity, false, false, activity)
+			tick(activity, true, false, activity)
+			tick("", true, false, "done")
+			tick("", true, false, "done")
+			if changes := c.drainAgentChanges(); len(changes) != 1 || changes[0].state != "done" {
+				t.Fatalf("completion events: %+v", changes)
+			}
+			tick(activity, false, false, activity)
+			tick(activity, true, false, activity)
+			tick(activity, true, true, activity)
+			tick("", false, false, "idle")
+		})
+	}
+}

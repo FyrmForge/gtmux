@@ -3,6 +3,7 @@ module github.com/FyrmForge/gtmux
 go 1.26.3
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/creack/pty v1.1.24
 	github.com/danielgatis/go-vte v1.0.4
 	github.com/mattn/go-runewidth v0.0.16
